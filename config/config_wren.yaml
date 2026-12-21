@@ -46,5 +46,5 @@ assays:
     fusion_file_path: "{base_dir}/{sample_id}_fusion_check.csv"
     # wren results directory paths
     newer_run_cutoff: 2404
-    newer_run_database_dir: /data/output/results/{run_str}/tso500_rna/post_processing/database
-    archive_run_database_dir: /data/output/archive_results/{year}/{month}/{run_str}/tso500_rna/post_processing/database
+    newer_run_database_dir: /data/output/results/{run_str}/TSO500/Gathered_Results/Database
+    archive_run_database_dir: /data/output/archive_results/{year}/{month}/{run_str}/TSO500/Gathered_Results/Database
