@@ -36,6 +36,22 @@ class TestNaming(unittest.TestCase):
 		self.assertTrue(uom.fusion_matches("CD74--ROS1;GOPC", "CD74--ROS1"))
 		self.assertTrue(uom.fusion_matches("GOPC;ROS1--CD74", "CD74--GOPC;ROS1"))
 
+	def test_normalize_fusion_name(self):
+		self.assertEqual(uom.normalize_fusion_name("CCDC6::RET"), "CCDC6--RET")
+		self.assertEqual(uom.normalize_fusion_name("CCDC6-RET"), "CCDC6--RET")
+		self.assertEqual(uom.normalize_fusion_name("AC016683.6;PAX8-PPARG"), "AC016683.6;PAX8--PPARG")
+		self.assertEqual(uom.normalize_fusion_name("CD74-ROS1;GOPC"), "CD74--ROS1;GOPC")
+		self.assertEqual(uom.normalize_fusion_name("EGFR"), "EGFR--EGFR")
+		self.assertEqual(uom.normalize_fusion_name("GOPC;ROS1--CD74"), "GOPC;ROS1--CD74")
+
+	def test_breakpoints_match(self):
+		ref = (("chr7", 55268106), ("chr7", 55863785))
+		self.assertTrue(uom.breakpoints_match(ref, (("chr7", 55268103), ("chr7", 55863785))))
+		self.assertTrue(uom.breakpoints_match(ref, (("chr7", 55863785), ("chr7", 55268103))))
+		self.assertFalse(uom.breakpoints_match(ref, (("chr7", 55268103), ("chr7", 55863885))))
+		self.assertFalse(uom.breakpoints_match(ref, (("chr7", 55268103), None)))
+		self.assertFalse(uom.breakpoints_match(None, (("chr7", 55268103), ("chr7", 55863785))))
+
 	def test_intragenic_event(self):
 		self.assertTrue(uom.fusion_matches("EGFR--EGFR", "EGFR--EGFR"))
 		self.assertFalse(uom.fusion_matches("EGFR--EGFR", "EGFR--SEPT14"))
@@ -120,14 +136,19 @@ class TestVariantMatching(unittest.TestCase):
 
 class TestMoreReferenceLoaders(unittest.TestCase):
 
-	def test_rna_reference(self):
-		ref = uom.load_reference_variants("reference_standards/RS_rna.txt", "rna_fusions")
+	def test_rna_reference_b37(self):
+		ref = uom.load_reference_variants("reference_standards/RS_rna.txt", "rna_fusions", "b37")
 		self.assertEqual(len(ref), 18)
-		self.assertIn("CCDC6--RET", ref)
-		self.assertIn("CD74--ROS1;GOPC", ref)
-		self.assertIn("AC016683.6;PAX8--PPARG", ref)
-		self.assertIn("EGFR--EGFR", ref)
+		self.assertIn("CCDC6--RET chr10:61665880 chr10:43612032", ref)
+		self.assertIn("EGFR--SEPTIN14 chr7:55268106 chr7:55863785", ref)
+		# names without a gene pair take their genes from the partner exon columns
+		self.assertIn("EGFR--EGFR chr7:55087058 chr7:55223523", ref)
+		self.assertIn("MET--MET chr7:116411708 chr7:116414935", ref)
 		self.assertTrue(all(v is None for v in ref.values()))
+
+	def test_rna_reference_b38(self):
+		ref = uom.load_reference_variants("reference_standards/RS_rna.txt", "rna_fusions", "b38")
+		self.assertIn("CCDC6--RET chr10:59906122 chr10:43116584", ref)
 
 	def test_missing_reference_raises(self):
 		with self.assertRaises(FileNotFoundError):
@@ -231,17 +252,39 @@ class TestEndToEnd(unittest.TestCase):
 		with self.assertRaises(ValueError):
 			self.run_main("dna", self.DNA_CONFIG)
 
+	# header and rows from a real fusion_check.csv
+	FUSION_CHECK = (
+		"fusion,exons,reference_reads_1,reference_reads_2,fusion_supporting_reads,left_breakpoint,right_breakpoint,type,in_ntc,"
+		"spanning_reads,spanning_reads_dedup,split_reads,split_reads_dedup,fusion_caller,fusion_score\n"
+		"TPM3-NTRK1,,0,6,35,chr1:154142876,chr1:156844361,Fusion,False,55,6,257,29,RnaFusionFilter,0.966\n"
+		"AC016683.6;PAX8-PPARG,,0,6,135,chr2:113992971,chr3:12421199,Fusion,False,276,36,1659,99,RnaFusionFilter,0.866\n"
+		"CD74-ROS1;GOPC,,4,0,42,chr5:149784243,chr6:117645578,Fusion,False,93,25,190,17,RnaFusionFilter,0.941\n"
+		"EGFR-SEPT14,,0,0,9,chr7:55268103,chr7:55863785,Fusion,False,0,0,19,9,RnaFusionFilter,0.55\n"
+		"KIF5B-ALK,,1,1,10,chr10:32306071,chr2:29446394,Fusion,False,1,1,1,1,RnaFusionFilter,0.5\n"
+		"EGFR,2-7/28,0,,10,chr7:55087058,chr7:55223522,Splice,False,0,0,0,0,,\n"
+		"MET,14/21,0,,12,chr7:116411708,chr7:116414934,Splice,False,0,0,0,0,,\n"
+	)
+
 	def test_rna_fusions(self):
 		self.write("rna.csv", "sample_id,worksheet,run_id\nSERA1,WS1,250101_RUN\n")
-		self.write("results/250101_RUN/SERA1_fusion_check.csv", "fusion,reads\nEML4--ALK,100\nKIF5B--RET,50\n")
+		self.write("results/250101_RUN/SERA1_fusion_check.csv", self.FUSION_CHECK)
 		out = self.run_main("rna", {
 			"reference_format": "rna_fusions",
+			"default_build": "b37",
 			"reference_standards": "RS_rna.txt",
 			"reference_samples": "rna.csv",
 			"fusion_file_path": "{base_dir}/{sample_id}_fusion_check.csv",
 		})
-		detected = set(out[out.variant_in_sample].variant)
-		self.assertEqual(detected, {"EML4--ALK", "KIF5B--RET"})
+		self.assertEqual(len(out), 18)
+		detected = dict(zip(out[out.variant_in_sample].variant.str.split().str[0], out[out.variant_in_sample].sample_variant))
+		self.assertEqual(detected, {
+			"TPM3--NTRK1": "TPM3-NTRK1",
+			"PAX8--PPARG": "AC016683.6;PAX8-PPARG",
+			"CD74--ROS1": "CD74-ROS1;GOPC",
+			"EGFR--SEPTIN14": "EGFR-SEPT14",  # gene renamed, matched on breakpoints
+			"EGFR--EGFR": "EGFR",
+			"MET--MET": "MET",
+		})
 
 
 if __name__ == "__main__":

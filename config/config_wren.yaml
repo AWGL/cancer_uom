@@ -9,7 +9,8 @@ output_dir: ./output/{year}/{assay}/
 #                        when samples use different reference standards (samples CSV needs a 'reference_standard' column)
 #   reference_samples:  filename in samples_dir
 #   variant_file_path / fusion_file_path: leave out if the assay has no variants / fusions
-#   default_build:      genome build substituted for {build} in reference_standards filenames (--build overrides)
+#   default_build:      genome build: substituted for {build} in reference_standards filenames (DNA), and picks the
+#                       breakpoint columns (RNA). --build overrides
 #   newer_run_cutoff:   runs whose first 4 digits (YYMM) are greater than this use newer_run_database_dir,
 #                       otherwise archive_run_database_dir. Defaults to 2404
 assays:
@@ -44,6 +45,8 @@ assays:
   rna:
     name: rna
     reference_format: rna_fusions
+    # build of the RS_rna.txt breakpoint columns to use - must match the pipeline's fusion_check breakpoints
+    default_build: b37
     reference_standards: RS_rna.txt
     reference_samples: rna.csv
     fusion_file_path: "{base_dir}/{sample_id}_fusion_check.csv"

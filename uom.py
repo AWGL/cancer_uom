@@ -26,6 +26,19 @@ DEFAULT_NEWER_RUN_CUTOFF = 2404
 CDS_MATCH_WINDOW = 20
 
 
+# A reference fusion whose gene names don't match (e.g. renamed genes such as SEPT14 / SEPTIN14) is still detected
+# if a called fusion has both breakpoints within this many bases of the reference breakpoints
+BREAKPOINT_MATCH_WINDOW = 10
+
+
+class SampleFusion(NamedTuple):
+	"""One fusion or splice event from a sample's *_fusion_check.csv."""
+	name: str                     # as written by the pipeline, e.g. 'EGFR-SEPT14'
+	partners: str                 # normalised, e.g. 'EGFR--SEPT14'
+	left_breakpoint: Optional[tuple]   # ('chr7', 55268103) or None
+	right_breakpoint: Optional[tuple]
+
+
 class SampleCall(NamedTuple):
 	"""One variant from a sample's *_variants.tsv."""
 	chrom: str
@@ -99,6 +112,56 @@ def normalize_cds(cds_str):
 	return cds_str or None
 
 
+def normalize_fusion_name(name):
+	"""
+	Convert a fusion name to 'GENE1--GENE2'.
+	'CCDC6::RET', 'CCDC6-RET' and 'CCDC6--RET' -> 'CCDC6--RET'. A single gene (splice events such as 'EGFR'
+	for EGFRvIII or 'MET' for exon 14 skipping) -> 'EGFR--EGFR'. Alternatives separated by ';' are kept.
+	For '-', the last hyphen is used, as 5' partners are more likely to have hyphens in their names (e.g. RP11-...).
+	"""
+	name = str(name).strip()
+	if "--" in name:
+		return name
+	if "::" in name:
+		left, _, right = name.partition("::")
+	elif "-" in name:
+		left, _, right = name.rpartition("-")
+	else:
+		left = right = name
+	return f"{left.strip()}--{right.strip()}"
+
+
+def parse_breakpoint(value):
+	"""'10:61665880' or 'chr10:61665880' -> ('chr10', 61665880). Returns None if not a breakpoint."""
+	match = re.match(r"^\s*(?:chr)?([^:\s]+):(\d+)\s*$", str(value)) if not pd.isna(value) else None
+	return (f"chr{match.group(1)}", int(match.group(2))) if match else None
+
+
+def parse_reference_fusion(variant):
+	"""
+	Split a reference fusion key into (partners, breakpoints).
+	'CCDC6--RET chr10:61665880 chr10:43612032' -> ('CCDC6--RET', (('chr10', 61665880), ('chr10', 43612032)))
+	'GOPC;ROS1--CD74' -> ('GOPC;ROS1--CD74', None)
+	"""
+	partners, *breakpoints = variant.split()
+	parsed = [parse_breakpoint(b) for b in breakpoints]
+	if len(parsed) == 2 and all(parsed):
+		return partners, tuple(parsed)
+	return partners, None
+
+
+def breakpoints_match(reference_breakpoints, called_breakpoints, window=BREAKPOINT_MATCH_WINDOW):
+	"""True if both breakpoints are on the same chromosomes and within `window` bases, in either order."""
+	if not reference_breakpoints or not all(called_breakpoints):
+		return False
+
+	def close(a, b):
+		return a[0] == b[0] and abs(a[1] - b[1]) <= window
+
+	(r5, r3), (c5, c3) = reference_breakpoints, called_breakpoints
+	return (close(r5, c5) and close(r3, c3)) or (close(r5, c3) and close(r3, c5))
+
+
 def fusion_partners(fusion_name):
 	"""
 	Split a fusion name into (5' genes, 3' genes).
@@ -127,7 +190,7 @@ def fusion_matches(reference_fusion, called_fusion):
 ###  Reference loaders  ###
 ###########################
 
-def load_ctdna_reference(rs_path):
+def load_ctdna_reference(rs_path, build=None):
 	"""
 	Load a SeraSeq-style CSV (e.g. rs_ctDNA.csv) with 'VCF_description' and 'AF%' columns.
 	AF% is a percentage and is converted to a fraction. Returns {variant: ref_vaf}.
@@ -163,7 +226,7 @@ def parse_percent(value):
 		return None
 
 
-def load_truq_reference(rs_path):
+def load_truq_reference(rs_path, build=None):
 	"""
 	Load a Horizon TruQ reference file. Two layouts are supported, detected from the first line:
 	- with a header row (e.g. TruQ1_RS_HD728_b38.txt): 'GRCh38 co-ordinates' as chrom:position (no base change)
@@ -220,26 +283,51 @@ def load_truq_reference_with_header(rs_path):
 	return ref_dict
 
 
-def load_rna_fusion_reference(rs_path):
+BUILD_COLUMN_LABELS = {"b37": "grch37", "b38": "grch38"}
+
+
+def load_rna_fusion_reference(rs_path, build=None):
 	"""
 	Load an RNA fusion reference file (e.g. RS_rna.txt): tab separated, fusion name in the first column.
-	Names are converted to the pipeline's 'GENE1--GENE2' format. Single gene entries
-	(intragenic events such as EGFR exon deletion, MET exon 14 skipping) become 'GENE--GENE'.
+	- Names like 'CCDC6::RET' are converted to 'CCDC6--RET'. Names without a gene pair ('EGFR Variant III',
+	  'MET ex 14 Skipping') take their genes from the "5' Partner Exon" / "3' Partner Exon" columns ('EGFR--EGFR')
+	- If the file has "5' Breakpoint GRCh37" / "3' Breakpoint GRCh37" columns (or GRCh38, chosen by build),
+	  they are added to the key, e.g. 'CCDC6--RET chr10:61665880 chr10:43612032', for breakpoint matching
 	Returns {fusion: None} as there is no expected VAF.
 	"""
 	df = pd.read_csv(rs_path, sep="\t", dtype=str, quoting=csv.QUOTE_NONE)
+	df.columns = [c.strip().lower() for c in df.columns]
+	name_col = df.columns[0]
+
+	def find_col(side, *words):
+		return next((c for c in df.columns if c.startswith(side) and all(w in c for w in words)), None)
+
+	exon_5, exon_3 = find_col("5'", "exon"), find_col("3'", "exon")
+	build_label = BUILD_COLUMN_LABELS.get(build, "grch37")
+	bp_5, bp_3 = find_col("5'", "breakpoint", build_label), find_col("3'", "breakpoint", build_label)
+	if any("breakpoint" in c for c in df.columns) and not (bp_5 and bp_3):
+		print(f"⚠️ Warning: no {build_label} breakpoint columns in {rs_path}, fusions will be matched on gene names only")
+
+	def first_word(value):
+		return str(value).split()[0] if not pd.isna(value) and str(value).strip() else None
+
 	ref_dict = {}
-	for name in df.iloc[:, 0].dropna():
-		name = str(name).strip()
-		if not name:
+	for _, row in df.iterrows():
+		name = row[name_col]
+		if pd.isna(name) or not str(name).strip():
 			continue
-		if "--" in name:
-			fusion = name
-		elif "-" in name:
-			left, right = name.split("-", 1)
-			fusion = f"{left}--{right}"
+		name = str(name).strip()
+
+		gene_5 = first_word(row[exon_5]) if exon_5 else None
+		gene_3 = first_word(row[exon_3]) if exon_3 else None
+		if "::" in name or "--" in name or not (gene_5 and gene_3):
+			fusion = normalize_fusion_name(name)
 		else:
-			fusion = f"{name}--{name}"
+			fusion = f"{gene_5}--{gene_3}"
+
+		breakpoints = [parse_breakpoint(row[bp_5]), parse_breakpoint(row[bp_3])] if bp_5 and bp_3 else []
+		if len(breakpoints) == 2 and all(breakpoints):
+			fusion += "".join(f" {chrom}:{pos}" for chrom, pos in breakpoints)
 		ref_dict[fusion] = None
 	return ref_dict
 
@@ -251,13 +339,13 @@ REFERENCE_LOADERS = {
 }
 
 
-def load_reference_variants(rs_path, reference_format="ctdna_csv"):
+def load_reference_variants(rs_path, reference_format="ctdna_csv", build=None):
 	"""Load a reference standard file using the loader for its format. Returns {variant: ref_vaf}."""
 	require_file(rs_path, "Reference standards file")
 	if reference_format not in REFERENCE_LOADERS:
 		raise ValueError(f"Unknown reference_format '{reference_format}', expected one of {list(REFERENCE_LOADERS)}")
 	print(f"Reference file               : {rs_path}")
-	return REFERENCE_LOADERS[reference_format](rs_path)
+	return REFERENCE_LOADERS[reference_format](rs_path, build=build)
 
 
 ###########################
@@ -300,7 +388,11 @@ def load_sample_variants(variant_path):
 
 
 def load_fusion_names(fusion_path):
-	"""Load all fusions ('GENE1--GENE2') from a *_fusion_check.csv as a list of strings."""
+	"""
+	Load all fusions and splice events from a *_fusion_check.csv as a list of SampleFusion.
+	Uses the 'fusion' column (or the first column if there is no header), plus 'left_breakpoint' and
+	'right_breakpoint' if present. Splice events are named with a single gene, e.g. 'EGFR' -> 'EGFR--EGFR'.
+	"""
 
 	if not os.path.exists(fusion_path):
 		print(f"fusion path does not exist   : {fusion_path}")
@@ -311,14 +403,22 @@ def load_fusion_names(fusion_path):
 	except pd.errors.EmptyDataError:
 		return []
 
-	# Use the 'fusion' column if present, otherwise assume the fusion name is the first column
-	if "fusion" in df.columns:
-		values = df["fusion"]
-	else:
+	if "fusion" not in df.columns:
 		df = pd.read_csv(fusion_path, sep=",", dtype=str, header=None)
-		values = df.iloc[:, 0]
+		df = df.rename(columns={0: "fusion"})
 
-	return [str(v).strip() for v in values.dropna() if "--" in str(v)]
+	fusions = []
+	for _, row in df.dropna(subset=["fusion"]).iterrows():
+		name = str(row["fusion"]).strip()
+		if not name:
+			continue
+		fusions.append(SampleFusion(
+			name=name,
+			partners=normalize_fusion_name(name),
+			left_breakpoint=parse_breakpoint(row.get("left_breakpoint")),
+			right_breakpoint=parse_breakpoint(row.get("right_breakpoint")),
+		))
+	return fusions
 
 
 ###########################
@@ -368,10 +468,14 @@ def compare_sample(ref_variants, sample_variants, sample_fusions):
 	"""Compare one sample against its reference standard. Yields one result dict per reference variant."""
 	for variant, ref_vaf in ref_variants.items():
 		if "--" in variant:
-			matched = next((f for f in sample_fusions if fusion_matches(variant, f)), None)
+			partners, breakpoints = parse_reference_fusion(variant)
+			matched = next((f for f in sample_fusions if fusion_matches(partners, f.partners)), None)
+			if matched is None:
+				matched = next((f for f in sample_fusions
+					if breakpoints_match(breakpoints, (f.left_breakpoint, f.right_breakpoint))), None)
 			yield {
 				"variant": variant,
-				"sample_variant": matched,
+				"sample_variant": matched.name if matched else None,
 				"reference_vaf": ref_vaf,
 				"sample_vaf": None,
 				"difference": None,
@@ -497,7 +601,8 @@ def main():
 		"- ctdna_csv:   CSV with columns 'AF%' and 'VCF_description' - see reference_standards/rs_ctDNA.csv\n"
 		"- truq:        Horizon TruQ tab separated file - see reference_standards/TruQ1_RS_HD728_b38.txt\n"
 		"               (b38: CDS mutation matched to the sample's hgvs_c near the position; b37: exact position and base change)\n"
-		"- rna_fusions: tab separated, fusion name in first column - see reference_standards/RS_rna.txt\n\n"
+		"- rna_fusions: tab separated, fusion name in first column - see reference_standards/RS_rna.txt\n"
+		"               (matched on gene names, or on both breakpoints if the names differ; --build picks the breakpoint columns)\n\n"
 		"Samples csv must have columns 'sample_id', 'worksheet' and 'run_id' - see reference_samples/ctdna.csv\n"
 		"For DNA it also needs 'reference_standard' (HD728 or HD730) - see reference_samples/dna.csv\n\n"
 		"Summary stats printed to terminal, full variants table saved to output/<year>/<assay>/<year>_<assay>[_<build>]_uom_results.csv",
@@ -509,8 +614,8 @@ def main():
 	parser.add_argument("--samples", help="Samples CSV, overrides the config")
 	parser.add_argument("--out", help="Output directory")
 	parser.add_argument("--build", choices=["b37", "b38"],
-		help="Genome build of the reference standards, for assays whose config filenames contain {build} (DNA).\n"
-		"Defaults to the assay's 'default_build' in the config (b38 for DNA)")
+		help="Genome build of the reference standards: chooses the TruQ files for DNA and the breakpoint columns for RNA.\n"
+		"Defaults to the assay's 'default_build' in the config (b38 for DNA, b37 for RNA)")
 	args = parser.parse_args()
 
 	require_file(args.config, "Config file")
@@ -532,7 +637,7 @@ def main():
 	if build and not args.rs:
 		print(f"Genome build                 : {build}")
 	references = {
-		name: load_reference_variants(path, reference_format)
+		name: load_reference_variants(path, reference_format, build)
 		for name, path in reference_files.items()
 	}
 

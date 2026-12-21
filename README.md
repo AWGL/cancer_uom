@@ -24,7 +24,7 @@ Uncertainty of measurement calculations for cancer NGS assays
    Where assay is one of ctdna, dna, rna
 
    The full results table is written to `output/<year>/<assay>/<year>_<assay>_uom_results.csv`
-   (for DNA the build is included, e.g. `2026_dna_b38_uom_results.csv`). VAF difference
+   (for DNA and RNA the build is included, e.g. `2026_dna_b38_uom_results.csv`). VAF difference
    stats and sensitivity (with Clopper-Pearson exact 95% CI, overall and per reference standard) are printed to the terminal.
 
 ### Instructions for yearly update
@@ -41,7 +41,7 @@ Uncertainty of measurement calculations for cancer NGS assays
    |-------|--------------------|-----------------------------|-------------------------|
    | ctdna | `rs_ctDNA.csv` (SeraSeq) | `ctdna_csv` - AF% is a percentage | `_variants.tsv` and `_fusion_check.csv` |
    | dna   | `TruQ1_RS_HD728_b38.txt`, `TruQ1_RS_HD730_b38.txt` (b37 versions kept) | `truq` - layout detected from the file | `_variants.tsv` only |
-   | rna   | `RS_rna.txt` (SeraSeq RNA) | `rna_fusions` - no VAF, sensitivity only | `_fusion_check.csv` only |
+   | rna   | `RS_rna.txt` (SeraSeq RNA) | `rna_fusions` - no VAF, sensitivity only, GRCh37 breakpoints by default | `_fusion_check.csv` only |
 
 ### DNA genome build
    - DNA uses the GRCh38 (b38) TruQ files by default (`default_build` in the config)
@@ -54,9 +54,16 @@ Uncertainty of measurement calculations for cancer NGS assays
    - The b37 files give position and base change (e.g. `7:140453136A>T`) and VAF as a fraction, so must match exactly
 
 ### Fusion matching
+   - Fusion names are converted to one format before comparing: `CCDC6::RET` (reference) and `CCDC6-RET` (pipeline) both become `CCDC6--RET`
    - A reference fusion is detected when both partner genes match a called fusion, using whole gene names (e.g. `EML4--ALK` is not matched by `KIF5B--ALK`)
-   - Alternative genes separated by `;` (e.g. `CD74--ROS1;GOPC`) match any of the listed genes, and partner order is not enforced
-   - RNA reference names like `CCDC6-RET` are converted to the pipeline's `CCDC6--RET` format. Single gene entries (EGFR exon deletion, MET exon 14 skipping) become `EGFR--EGFR` / `MET--MET` - check how the pipeline reports these and amend if needed
+   - Alternative genes separated by `;` (e.g. `CD74-ROS1;GOPC`, `AC016683.6;PAX8-PPARG`) match any of the listed genes, and partner order is not enforced
+   - RNA reference entries without a gene pair (`EGFR Variant III`, `MET ex 14 Skipping`) take their genes from the partner exon
+     columns, giving `EGFR--EGFR` / `MET--MET`. These match the pipeline's splice events, which are named with one gene (`EGFR`, `MET`)
+   - If the gene names don't match, a fusion is still detected when both breakpoints are within 10 bp of the reference breakpoints
+     (`BREAKPOINT_MATCH_WINDOW` in uom.py). This catches renamed genes, e.g. reference `EGFR::SEPTIN14` vs pipeline `EGFR-SEPT14`
+   - The pipeline's fusion breakpoints are GRCh37, so the GRCh37 columns of `RS_rna.txt` are used (`default_build: b37` in the config,
+     `--build b38` to use the GRCh38 columns)
+   - The reference breakpoints are included in the `variant` column of the output, and the called fusion that matched is in `sample_variant`
 
 ### Tests
    ```
