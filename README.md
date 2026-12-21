@@ -50,6 +50,3 @@ Uncertainty of measurement calculations for cancer NGS assays
    - ```ls``` the filepath printed to the terminal. If no file is found:
       - find the true path and add a corresponding entry to the relevant config section
       - and add an elif rule to the build_file_path function following the existing assay_config.get() convention 
-  
-### Inserting worksheet ID into output
-  Check in the sample sheet manually that where you 'cut' is the correct column that will extract the worksheet ID.
