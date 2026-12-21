@@ -360,7 +360,7 @@ def load_reference_variants(rs_path, reference_format="ctdna_csv", build=None):
 ###  Sample loaders     ###
 ###########################
 
-def load_sample_variants(variant_path, sample_id=None, pass_only=True):
+def load_sample_variants(variant_path, sample_id=None, allowed_filters=None):
 	"""
 	Load one *_variants.tsv file (or annotated VCF, see load_vcf_variants) → dict {variant: SampleCall},
 	where variant is e.g. 'chr7:140753336A>T'. The CDS change comes from the 'hgvs_c' column if the file has one.
@@ -371,7 +371,7 @@ def load_sample_variants(variant_path, sample_id=None, pass_only=True):
 		return {}
 
 	if variant_path.endswith((".vcf", ".vcf.gz")):
-		return load_vcf_variants(variant_path, sample_id, pass_only)
+		return load_vcf_variants(variant_path, sample_id, allowed_filters)
 
 	try:
 		df = pd.read_csv(variant_path, sep="\t", dtype=str)
@@ -398,7 +398,9 @@ def load_sample_variants(variant_path, sample_id=None, pass_only=True):
 	return variants
 
 
-VCF_VAF_FIELDS = ("AF", "VF", "VAF")  # FORMAT fields tried in turn for the VAF, before falling back to AD
+VCF_VAF_FIELDS = ("AF", "VF", "VAF")  # FORMAT fields tried in turn for the VAF if there is no AD
+# FILTER values accepted as a call if the config has no vcf_allowed_filters
+DEFAULT_VCF_ALLOWED_FILTERS = ("PASS", ".")
 
 
 def parse_vcf_annotation_header(line):
@@ -419,7 +421,18 @@ def parse_vcf_annotation_header(line):
 
 
 def vcf_vaf(format_values, alt_index):
-	"""VAF for the alt allele at alt_index from a {FORMAT key: value} dict, or None."""
+	"""
+	VAF for the alt allele at alt_index from a {FORMAT key: value} dict, or None.
+	Calculated from read counts (alt reads in AD / total of AD), as FORMAT AF is rounded (e.g. to 3 decimal places).
+	Falls back to the AF, VF or VAF field if there is no usable AD.
+	"""
+	try:
+		depths = [int(d) for d in format_values.get("AD", "").split(",")]
+		total = sum(depths)
+		if total:
+			return depths[alt_index + 1] / total
+	except (ValueError, IndexError):
+		pass
 	for key in VCF_VAF_FIELDS:
 		values = format_values.get(key, "").split(",")
 		if alt_index < len(values):
@@ -427,22 +440,24 @@ def vcf_vaf(format_values, alt_index):
 				return float(values[alt_index])
 			except ValueError:
 				pass
-	try:
-		depths = [int(d) for d in format_values.get("AD", "").split(",")]
-		total = sum(depths)
-		return depths[alt_index + 1] / total if total else None
-	except (ValueError, IndexError):
-		return None
+	return None
 
 
-def load_vcf_variants(vcf_path, sample_id=None, pass_only=True):
+def filter_allowed(filter_value, allowed_filters):
+	"""True if every flag in a VCF FILTER value (e.g. 'clustered_events;multiallelic') is in allowed_filters."""
+	return all(flag in allowed_filters for flag in filter_value.split(";"))
+
+
+def load_vcf_variants(vcf_path, sample_id=None, allowed_filters=None):
 	"""
 	Load an annotated VCF (.vcf or .vcf.gz) → dict {variant: SampleCall}.
-	- VAF comes from the FORMAT field AF, VF or VAF, or alt reads / total reads from AD
+	- VAF is alt reads / total reads from FORMAT AD (or the AF, VF or VAF field if there is no AD)
 	- CDS changes come from the HGVSc field of the VEP CSQ annotation (or HGVS.c of snpEff ANN), for every transcript
-	- If pass_only, records whose FILTER is not PASS or '.' are skipped
+	- Records are only used if every flag in FILTER is in allowed_filters (default PASS or '.'), e.g. to accept
+	  Mutect2's multiallelic and clustered_events flags, which are expected in reference standards
 	- The sample column whose name contains sample_id is used, otherwise the first sample column
 	"""
+	allowed_filters = set(allowed_filters or DEFAULT_VCF_ALLOWED_FILTERS)
 	opener = gzip.open if vcf_path.endswith(".gz") else open
 	annotation = None
 	sample_col = 9
@@ -464,7 +479,7 @@ def load_vcf_variants(vcf_path, sample_id=None, pass_only=True):
 			if len(cols) <= sample_col:
 				continue
 			chrom, pos, _, ref, alts, _, filt, info, fmt = cols[:9]
-			if pass_only and filt not in ("PASS", "."):
+			if not filter_allowed(filt, allowed_filters):
 				continue
 
 			cds = set()
@@ -771,7 +786,7 @@ def main():
 
 		variant_path, fusion_path = build_file_path(assay_config, run_id, sample_id)
 		sample_variants = (
-			load_sample_variants(variant_path, sample_id, assay_config.get("vcf_pass_only", True)) if variant_path else {}
+			load_sample_variants(variant_path, sample_id, assay_config.get("vcf_allowed_filters")) if variant_path else {}
 		)
 		sample_fusions = load_fusion_names(fusion_path) if fusion_path else []
 

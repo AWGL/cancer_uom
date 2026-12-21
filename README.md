@@ -57,9 +57,13 @@ Uncertainty of measurement calculations for cancer NGS assays
    - Before June 2026 the DNA pipeline filtered out of panel variants from `*_variants.tsv`, so for these runs the annotated VCF is read instead:
      `/Output/results/<run_id>/TSO500/DNA_Analysis/results/annotation/<run_id>_<sample_id>_annot_gnomad_filt.vcf.gz`
      (`vcf_run_cutoff` and `vcf_file_path` in the config; the `newer_run_cutoff` rule for `*_variants.tsv` is unchanged)
-   - VAF is taken from the FORMAT field `AF`, `VF` or `VAF`, or calculated from `AD`. The c. change comes from the VEP `CSQ` `HGVSc`
-     field, for every annotated transcript
-   - Only records with FILTER `PASS` (or `.`) are used. Set `vcf_pass_only: false` in the config to include filtered records
+   - VAF is calculated from read counts (alt reads / total reads in FORMAT `AD`), as the FORMAT `AF` field is rounded to 3 decimal
+     places. `AF`, `VF` or `VAF` is only used if there is no `AD`. The c. change comes from the VEP `CSQ` `HGVSc` field, for every
+     annotated transcript
+   - A record is used only if every flag in its FILTER column is in `vcf_allowed_filters` in the config, currently
+     `PASS`, `.`, `multiallelic` and `clustered_events`. The last two are Mutect2 flags that are expected in the TruQ standards
+     (BRAF V600E and V600K share a position; KRAS G12A, G12R and G13D are within 5 bp) and are kept by the pipeline in
+     `*_variants.tsv`. Other flags (e.g. `weak_evidence`) are not counted as calls
    - The sample column whose name contains the sample id is used, otherwise the first sample column
 
 ### Fusion matching

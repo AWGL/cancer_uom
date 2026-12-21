@@ -181,16 +181,22 @@ class TestBuildFilePath(unittest.TestCase):
 		self.assertEqual(uom.build_file_path(config, "260612_X", "S1")[0], "/new/260612_X/S1_variants.tsv")
 
 
-# A small VEP annotated VCF. Two samples, to check the right sample column is used
+# A small VEP annotated VCF. Two samples, to check the right sample column is used.
+# FILTER values as seen on wren: BRAF V600E/V600K 'multiallelic', KRAS 'clustered_events'
 VCF_TEXT = """##fileformat=VCFv4.2
 ##INFO=<ID=CSQ,Number=.,Type=String,Description="Consequence annotations from Ensembl VEP. Format: Allele|Consequence|SYMBOL|Feature|HGVSc|HGVSp">
 ##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">
 ##FORMAT=<ID=AF,Number=A,Type=Float,Description="Allele fractions">
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNTC\tHD728-8
-chr7\t140753336\t.\tA\tT\t50\tPASS\tCSQ=T|missense_variant|BRAF|ENST00000646891.2|ENST00000646891.2:c.1799T>A|p.Val600Glu,T|missense_variant|BRAF|ENST00000496384.7|ENST00000496384.7:c.1919T>A|p.Val640Glu\tAD:AF\t100,0:0\t920,80:0.08
-chr12\t25245347\t.\tC\tT\t50\t.\tCSQ=T|missense_variant|KRAS|ENST00000311936.8|ENST00000311936.8:c.38G>A|p.Gly13Asp\tAD\t100,0\t750,250
+chr7\t140753336\t.\tA\tT\t50\tmultiallelic\tCSQ=T|missense_variant|BRAF|ENST00000646891.2|ENST00000646891.2:c.1799T>A|p.Val600Glu,T|missense_variant|BRAF|ENST00000496384.7|ENST00000496384.7:c.1919T>A|p.Val640Glu\tAD:AF\t100,0:0\t921,79:0.08
+chr7\t140753336\t.\tAC\tTT\t50\tmultiallelic\tCSQ=TT|missense_variant|BRAF|ENST00000646891.2|ENST00000646891.2:c.1798_1799delinsAA|p.Val600Lys\tAD:AF\t100,0:0\t960,40:0.04
+chr12\t25245347\t.\tC\tT\t50\tclustered_events\tCSQ=T|missense_variant|KRAS|ENST00000311936.8|ENST00000311936.8:c.38G>A|p.Gly13Asp\tAD\t100,0\t750,250
+chr7\t55174014\t.\tG\tA\t50\tPASS\tCSQ=A|missense_variant|EGFR|ENST00000275493.7|ENST00000275493.7:c.2155G>A|p.Gly719Ser\tAF\t0\t0.167
+chr12\t25245350\t.\tC\tG\t50\tclustered_events;weak_evidence\tCSQ=G|missense_variant|KRAS|ENST00000311936.8|ENST00000311936.8:c.35G>C|p.Gly12Ala\tAD\t100,0\t950,50
 chr3\t179234297\t.\tA\tG\t50\tLowVF\tCSQ=G|missense_variant|PIK3CA|ENST00000263967.4|ENST00000263967.4:c.3140A>G|p.His1047Arg\tAD:AF\t100,0:0\t700,300:0.3
 """
+
+ALLOWED = ["PASS", ".", "multiallelic", "clustered_events"]
 
 
 class TestVcfLoader(unittest.TestCase):
@@ -204,27 +210,41 @@ class TestVcfLoader(unittest.TestCase):
 	def tearDown(self):
 		self.tmp.cleanup()
 
-	def test_reads_vaf_cds_and_skips_non_pass(self):
+	def load(self, allowed=ALLOWED):
 		with mock.patch("builtins.print"):
-			variants = uom.load_sample_variants(self.path, "HD728-8")
-		self.assertEqual(set(variants), {"chr7:140753336A>T", "chr12:25245347C>T"})
-		braf = variants["chr7:140753336A>T"]
-		self.assertEqual(braf.vaf, 0.08)
-		self.assertEqual(braf.cds, frozenset({"c.1799T>A", "c.1919T>A"}))
-		# no AF field: VAF from AD
-		self.assertEqual(variants["chr12:25245347C>T"].vaf, 0.25)
+			return uom.load_sample_variants(self.path, "HD728-8", allowed)
 
-	def test_include_non_pass(self):
-		with mock.patch("builtins.print"):
-			variants = uom.load_sample_variants(self.path, "HD728-8", pass_only=False)
-		self.assertEqual(variants["chr3:179234297A>G"].vaf, 0.3)
+	def test_allowed_filters(self):
+		variants = self.load()
+		# weak_evidence and LowVF are not allowed, even alongside an allowed flag
+		self.assertEqual(set(variants), {
+			"chr7:140753336A>T", "chr7:140753336AC>TT", "chr12:25245347C>T", "chr7:55174014G>A",
+		})
+
+	def test_default_is_pass_only(self):
+		self.assertEqual(set(self.load(None)), {"chr7:55174014G>A"})
+
+	def test_vaf_from_read_counts(self):
+		variants = self.load()
+		# AD 921,79 -> 0.079, not the rounded FORMAT AF of 0.08
+		self.assertEqual(variants["chr7:140753336A>T"].vaf, 0.079)
+		self.assertEqual(variants["chr12:25245347C>T"].vaf, 0.25)
+		# no AD: falls back to AF
+		self.assertEqual(variants["chr7:55174014G>A"].vaf, 0.167)
+
+	def test_cds_from_all_transcripts(self):
+		self.assertEqual(self.load()["chr7:140753336A>T"].cds, frozenset({"c.1799T>A", "c.1919T>A"}))
 
 	def test_matches_b38_truq(self):
-		with mock.patch("builtins.print"):
-			variants = uom.load_sample_variants(self.path, "HD728-8")
-		ref = {"chr7:140753336 c.1799T>A": 0.077, "chr12:25245347 c.38G>A": 0.25, "chr3:179234297 c.3140A>G": 0.3}
-		out = {r["variant"]: r["variant_in_sample"] for r in uom.compare_sample(ref, variants, [])}
-		self.assertEqual(out, {"chr7:140753336 c.1799T>A": True, "chr12:25245347 c.38G>A": True, "chr3:179234297 c.3140A>G": False})
+		ref = {
+			"chr7:140753336 c.1799T>A": 0.077, "chr7:140753335 c.1798_1799delinsAA": 0.038,
+			"chr12:25245347 c.38G>A": 0.25, "chr12:25245350 c.35G>C": 0.05, "chr3:179234297 c.3140A>G": 0.3,
+		}
+		out = {r["variant"]: r["variant_in_sample"] for r in uom.compare_sample(ref, self.load(), [])}
+		self.assertEqual(out, {
+			"chr7:140753336 c.1799T>A": True, "chr7:140753335 c.1798_1799delinsAA": True,
+			"chr12:25245347 c.38G>A": True, "chr12:25245350 c.35G>C": False, "chr3:179234297 c.3140A>G": False,
+		})
 
 
 class TestEndToEnd(unittest.TestCase):

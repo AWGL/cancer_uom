@@ -39,10 +39,12 @@ assays:
     reference_samples: dna.csv
     variant_file_path: "{base_dir}/{sample_id}_variants.tsv"
     # Runs up to and including vcf_run_cutoff (YYMM) had out of panel variants filtered out of *_variants.tsv,
-    # so the annotated VCF is read instead. vcf_pass_only: only use records with FILTER PASS (or '.')
+    # so the annotated VCF is read instead. vcf_allowed_filters: VCF FILTER values counted as a call - a record is
+    # used only if all its flags are listed. Mutect2's multiallelic and clustered_events are expected in the TruQ standards
+    # (BRAF V600E and V600K share a position, KRAS G12A/G12R/G13D are within 5 bp) and are kept in *_variants.tsv
     vcf_run_cutoff: 2605
     vcf_file_path: "/Output/results/{run_str}/TSO500/DNA_Analysis/results/annotation/{run_str}_{sample_id}_annot_gnomad_filt.vcf.gz"
-    vcf_pass_only: true
+    vcf_allowed_filters: [PASS, ".", multiallelic, clustered_events]
     # wren results directory paths
     newer_run_cutoff: 2404
     newer_run_database_dir: /data/output/results/{run_str}/tso500_dna/post_processing/database
