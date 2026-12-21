@@ -10,6 +10,8 @@ use help flag for more info
 import argparse
 import csv
 import os
+import re
+from typing import NamedTuple, Optional
 
 import numpy as np
 import pandas as pd
@@ -18,6 +20,18 @@ from scipy.stats import binomtest
 
 
 DEFAULT_NEWER_RUN_CUTOFF = 2404
+
+# A reference variant given as position + CDS change (TruQ b38) matches a sample call on the same chromosome
+# with the same CDS change, within this many bases of the reference position (indel / delins positions can differ)
+CDS_MATCH_WINDOW = 20
+
+
+class SampleCall(NamedTuple):
+	"""One variant from a sample's *_variants.tsv."""
+	chrom: str
+	pos: int
+	vaf: float
+	cds: Optional[str]  # c. change without the transcript, e.g. 'c.1799T>A', or None if the file has no hgvs_c
 
 
 ###########################
@@ -77,6 +91,14 @@ def normalize_variant(variant_str):
 	return variant_str
 
 
+def normalize_cds(cds_str):
+	"""'NM_004333.6:c.1799T>A' or ' c.1799T>A ' -> 'c.1799T>A'. Returns None if empty."""
+	if pd.isna(cds_str):
+		return None
+	cds_str = str(cds_str).strip().split(":")[-1].strip()
+	return cds_str or None
+
+
 def fusion_partners(fusion_name):
 	"""
 	Split a fusion name into (5' genes, 3' genes).
@@ -133,13 +155,29 @@ def load_ctdna_reference(rs_path):
 	return ref_dict
 
 
+def parse_percent(value):
+	"""'7.70%' or '7.7' -> 0.077. Returns None if not a number."""
+	try:
+		return np.round(float(str(value).strip().rstrip("%")) / 100, 5)
+	except (ValueError, TypeError):
+		return None
+
+
 def load_truq_reference(rs_path):
 	"""
-	Load a Horizon TruQ reference file (e.g. TruQ1_RS_HD728.txt): tab separated, no header.
-	Columns used: 4 = chromosome, 5 = position and base change, 8 = expected VAF as a fraction.
-	Returns {variant: ref_vaf}.
+	Load a Horizon TruQ reference file. Two layouts are supported, detected from the first line:
+	- with a header row (e.g. TruQ1_RS_HD728_b38.txt): 'GRCh38 co-ordinates' as chrom:position (no base change)
+	  and 'Expected allelic frequency (%)' as a percentage
+	- no header (e.g. TruQ1_RS_HD728_b37.txt): column 4 = chromosome, 5 = position and base change,
+	  8 = expected VAF as a fraction
+	Returns {variant: ref_vaf}. Variants without a base change are matched to samples on position only.
 	"""
-	df = pd.read_csv(rs_path, sep="\t", header=None, dtype=str, quoting=csv.QUOTE_NONE)
+	with open(rs_path, encoding="utf-8", errors="replace") as f:
+		first_line = f.readline()
+	if first_line.strip().lower().startswith("gene"):
+		return load_truq_reference_with_header(rs_path)
+
+	df = pd.read_csv(rs_path, sep="\t", header=None, dtype=str, quoting=csv.QUOTE_NONE, encoding_errors="replace")
 	ref_dict = {}
 	for _, row in df.iterrows():
 		if pd.isna(row[3]) or pd.isna(row[4]):
@@ -151,6 +189,34 @@ def load_truq_reference(rs_path):
 			vaf = None
 		if variant:
 			ref_dict[variant] = vaf
+	return ref_dict
+
+
+def load_truq_reference_with_header(rs_path):
+	"""Load a TruQ reference file with a header row (see load_truq_reference)."""
+	df = pd.read_csv(rs_path, sep="\t", dtype=str, quoting=csv.QUOTE_NONE, encoding_errors="replace")
+	df.columns = [c.strip().lower() for c in df.columns]
+
+	coord_col = next((c for c in df.columns if "co-ordinate" in c or "coordinate" in c), None)
+	cds_col = next((c for c in df.columns if "cds" in c), None)
+	af_col = next((c for c in df.columns if "expected" in c), None)
+	if coord_col is None:
+		raise ValueError(f"Couldn't find a 'co-ordinates' column in {rs_path}, found: {list(df.columns)}")
+	if cds_col is None:
+		print(f"⚠️ Warning: no 'CDS mutation' column found in {rs_path}, variants will be matched on position only")
+	if af_col is None:
+		print(f"⚠️ Warning: no 'Expected allelic frequency' column found in {rs_path}, reference VAFs will be empty")
+
+	ref_dict = {}
+	for _, row in df.iterrows():
+		variant = normalize_variant(row[coord_col])
+		if not variant:
+			continue
+		cds = normalize_cds(row[cds_col]) if cds_col else None
+		if cds:
+			# e.g. 'chr7:140753336 c.1799T>A'
+			variant = f"{variant} {cds}"
+		ref_dict[variant] = parse_percent(row[af_col]) if af_col else None
 	return ref_dict
 
 
@@ -199,7 +265,10 @@ def load_reference_variants(rs_path, reference_format="ctdna_csv"):
 ###########################
 
 def load_sample_variants(variant_path):
-	"""Load one *_variants.tsv file → dict {variant: sample_vaf}."""
+	"""
+	Load one *_variants.tsv file → dict {variant: SampleCall}, where variant is e.g. 'chr7:140753336A>T'.
+	The CDS change comes from the 'hgvs_c' column if the file has one.
+	"""
 
 	if not os.path.exists(variant_path):
 		print(f"variant path does not exist  : {variant_path}")
@@ -216,14 +285,17 @@ def load_sample_variants(variant_path):
 		)
 
 	df = df.dropna(subset=["chr", "pos", "ref", "alt", "vaf"])
+	has_cds = "hgvs_c" in df.columns
 	variants = {}
 	for _, r in df.iterrows():
 		variant = normalize_variant(f"{r['chr']}:{r['pos']}{r['ref']}>{r['alt']}")
 		try:
 			vaf = np.round(float(r["vaf"]), 5)
+			pos = int(r["pos"])
 		except (ValueError, TypeError):
 			continue
-		variants[variant] = vaf
+		cds = normalize_cds(r["hgvs_c"]) if has_cds else None
+		variants[variant] = SampleCall(chrom=variant.split(":")[0], pos=pos, vaf=vaf, cds=cds)
 	return variants
 
 
@@ -253,21 +325,62 @@ def load_fusion_names(fusion_path):
 ###  Comparison         ###
 ###########################
 
+def find_sample_call(variant, sample_variants):
+	"""
+	Return (sample_variant, sample_vaf) for a reference variant, or (None, None) if not called.
+	Three kinds of reference variant:
+	- position and CDS change (TruQ b38, e.g. 'chr7:140753336 c.1799T>A'): a call on the same chromosome with the
+	  same hgvs_c, within CDS_MATCH_WINDOW bases of the position
+	- position and base change (ctDNA, TruQ b37, e.g. 'chr7:140453136A>T'): an exact match
+	- position only (e.g. 'chr7:140753336'): any call at that position
+	If several calls match, the highest VAF is used and a warning printed.
+	"""
+	location, _, ref_cds = variant.partition(" ")
+	if not ref_cds and ">" in variant:
+		call = sample_variants.get(variant)
+		return (variant, call.vaf) if call else (None, None)
+
+	match = re.match(r"^(chr[^:]+):(\d+)$", location)
+	if not match:
+		raise ValueError(f"Can't read reference variant '{variant}'")
+	ref_chrom, ref_pos = match.group(1), int(match.group(2))
+
+	if ref_cds:
+		candidates = [
+			(called, call) for called, call in sample_variants.items()
+			if call.chrom == ref_chrom and call.cds == ref_cds and abs(call.pos - ref_pos) <= CDS_MATCH_WINDOW
+		]
+	else:
+		candidates = [
+			(called, call) for called, call in sample_variants.items()
+			if call.chrom == ref_chrom and call.pos == ref_pos
+		]
+
+	if not candidates:
+		return None, None
+	if len(candidates) > 1:
+		print(f"⚠️ Warning: {len(candidates)} calls match {variant} ({', '.join(c for c, _ in candidates)}), using the highest VAF")
+	called, call = max(candidates, key=lambda c: c[1].vaf)
+	return called, call.vaf
+
+
 def compare_sample(ref_variants, sample_variants, sample_fusions):
 	"""Compare one sample against its reference standard. Yields one result dict per reference variant."""
 	for variant, ref_vaf in ref_variants.items():
 		if "--" in variant:
+			matched = next((f for f in sample_fusions if fusion_matches(variant, f)), None)
 			yield {
 				"variant": variant,
+				"sample_variant": matched,
 				"reference_vaf": ref_vaf,
 				"sample_vaf": None,
 				"difference": None,
 				"percent_difference": None,
-				"variant_in_sample": any(fusion_matches(variant, f) for f in sample_fusions),
+				"variant_in_sample": matched is not None,
 			}
 			continue
 
-		sample_vaf = sample_variants.get(variant)
+		sample_variant, sample_vaf = find_sample_call(variant, sample_variants)
 		if sample_vaf is not None and ref_vaf is not None:
 			diff = np.round(sample_vaf - ref_vaf, 5)
 			pct_diff = np.round((diff / ref_vaf * 100) if ref_vaf != 0 else 0, 3)
@@ -276,11 +389,12 @@ def compare_sample(ref_variants, sample_variants, sample_fusions):
 
 		yield {
 			"variant": variant,
+			"sample_variant": sample_variant,
 			"reference_vaf": ref_vaf,
 			"sample_vaf": sample_vaf,
 			"difference": diff,
 			"percent_difference": pct_diff,
-			"variant_in_sample": variant in sample_variants,
+			"variant_in_sample": sample_variant is not None,
 		}
 
 
@@ -333,20 +447,29 @@ def summarise(out_df):
 ###  Programme          ###
 ###########################
 
-def resolve_reference_files(config, assay_config, rs_override):
+def resolve_reference_files(config, assay_config, rs_override, build=None):
 	"""
 	Return {reference_standard_name: path}.
 	The assay's 'reference_standards' config is either one filename, or a mapping of
 	reference standard name -> filename (DNA, where each sample uses HD728 or HD730).
+	Filenames may contain '{build}', which is filled in with the genome build (e.g. b38).
 	"""
 	if rs_override:
 		return {os.path.splitext(os.path.basename(rs_override))[0]: rs_override}
 
 	reference_dir = config.get("reference_dir", "")
+
+	def path_for(filename):
+		if "{build}" in filename:
+			if not build:
+				raise ValueError(f"Reference file '{filename}' needs a genome build: set 'default_build' in the config or use --build")
+			filename = filename.format(build=build)
+		return os.path.join(reference_dir, filename)
+
 	rs_config = assay_config.get("reference_standards")
 	if isinstance(rs_config, dict):
-		return {name: os.path.join(reference_dir, filename) for name, filename in rs_config.items()}
-	return {os.path.splitext(rs_config)[0]: os.path.join(reference_dir, rs_config)}
+		return {name: path_for(filename) for name, filename in rs_config.items()}
+	return {os.path.splitext(rs_config)[0]: path_for(rs_config)}
 
 
 def reference_for_sample(srow, references):
@@ -372,11 +495,12 @@ def main():
 		"Compare reference variants with sample variants.\n\n"
 		"Reference standard formats (set per assay with 'reference_format' in the config):\n"
 		"- ctdna_csv:   CSV with columns 'AF%' and 'VCF_description' - see reference_standards/rs_ctDNA.csv\n"
-		"- truq:        Horizon TruQ tab separated file, no header - see reference_standards/TruQ1_RS_HD728.txt\n"
+		"- truq:        Horizon TruQ tab separated file - see reference_standards/TruQ1_RS_HD728_b38.txt\n"
+		"               (b38: CDS mutation matched to the sample's hgvs_c near the position; b37: exact position and base change)\n"
 		"- rna_fusions: tab separated, fusion name in first column - see reference_standards/RS_rna.txt\n\n"
 		"Samples csv must have columns 'sample_id', 'worksheet' and 'run_id' - see reference_samples/ctdna.csv\n"
 		"For DNA it also needs 'reference_standard' (HD728 or HD730) - see reference_samples/dna.csv\n\n"
-		"Summary stats printed to terminal, full variants table saved to output/<year>/<assay>/<year>_<assay>_uom_results.csv",
+		"Summary stats printed to terminal, full variants table saved to output/<year>/<assay>/<year>_<assay>[_<build>]_uom_results.csv",
 		formatter_class=argparse.RawTextHelpFormatter
 	)
 	parser.add_argument("assay", choices=["ctdna", "dna", "rna"], help="Assay type, required")
@@ -384,6 +508,9 @@ def main():
 	parser.add_argument("--rs", help="Reference standards file, overrides the config (used for every sample)")
 	parser.add_argument("--samples", help="Samples CSV, overrides the config")
 	parser.add_argument("--out", help="Output directory")
+	parser.add_argument("--build", choices=["b37", "b38"],
+		help="Genome build of the reference standards, for assays whose config filenames contain {build} (DNA).\n"
+		"Defaults to the assay's 'default_build' in the config (b38 for DNA)")
 	args = parser.parse_args()
 
 	require_file(args.config, "Config file")
@@ -400,7 +527,10 @@ def main():
 	require_file(args.samples, "Reference samples file")
 
 	reference_format = assay_config.get("reference_format", "ctdna_csv")
-	reference_files = resolve_reference_files(config, assay_config, args.rs)
+	build = args.build or assay_config.get("default_build")
+	reference_files = resolve_reference_files(config, assay_config, args.rs, build)
+	if build and not args.rs:
+		print(f"Genome build                 : {build}")
 	references = {
 		name: load_reference_variants(path, reference_format)
 		for name, path in reference_files.items()
@@ -436,7 +566,8 @@ def main():
 			})
 
 	out_df = pd.DataFrame(results)
-	filepath = os.path.join(args.out, f"{year}_{args.assay}_uom_results.csv")
+	build_suffix = f"_{build}" if build and not args.rs else ""
+	filepath = os.path.join(args.out, f"{year}_{args.assay}{build_suffix}_uom_results.csv")
 	out_df.to_csv(filepath, index=False)
 	print(f"✅ Wrote {len(out_df)} rows to {filepath}\n")
 

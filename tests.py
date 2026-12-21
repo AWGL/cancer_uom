@@ -49,11 +49,76 @@ class TestReferenceLoaders(unittest.TestCase):
 		self.assertIsNone(ref["chr17:41245586CT>C"])
 		self.assertIn("GOPC;ROS1--CD74", ref)
 
-	def test_truq_reference(self):
-		ref = uom.load_reference_variants("reference_standards/TruQ1_RS_HD728.txt", "truq")
+	def test_truq_b37_reference(self):
+		ref = uom.load_reference_variants("reference_standards/TruQ1_RS_HD728_b37.txt", "truq")
 		self.assertEqual(len(ref), 14)
 		self.assertEqual(ref["chr7:140453136A>T"], 0.077)
 		self.assertEqual(ref["chr13:28592634CATG>C"], 0.05)
+
+	def test_truq_b38_reference(self):
+		for name in ("HD728", "HD730"):
+			ref = uom.load_reference_variants(f"reference_standards/TruQ1_RS_{name}_b38.txt", "truq")
+			self.assertEqual(len(ref), 14, name)
+			self.assertEqual(ref["chr7:140753336 c.1799T>A"], 0.077, name)
+			self.assertEqual(ref["chr3:179234297 c.3140A>G"], 0.3, name)
+
+	def test_normalize_cds(self):
+		self.assertEqual(uom.normalize_cds("NM_006015.6:c.1015del"), "c.1015del")
+		self.assertEqual(uom.normalize_cds(" c.1799T>A "), "c.1799T>A")
+		self.assertIsNone(uom.normalize_cds(float("nan")))
+
+
+def call(variant, vaf, cds=None):
+	"""Build a {variant: SampleCall} entry for tests."""
+	chrom, rest = variant.split(":")
+	pos = int("".join(ch for ch in rest if ch.isdigit()))
+	return {variant: uom.SampleCall(chrom=chrom, pos=pos, vaf=vaf, cds=cds)}
+
+
+class TestVariantMatching(unittest.TestCase):
+
+	def test_cds_reference_matches_same_cds_near_position(self):
+		ref = {"chr7:140753336 c.1799T>A": 0.077, "chr7:140753335 c.1798_1799delinsAA": 0.038}
+		sample = {
+			**call("chr7:140753336A>T", 0.08, "c.1799T>A"),
+			**call("chr7:140753336AC>TT", 0.04, "c.1798_1799delinsAA"),
+		}
+		out = {r["variant"]: r for r in uom.compare_sample(ref, sample, [])}
+		self.assertEqual(out["chr7:140753336 c.1799T>A"]["sample_variant"], "chr7:140753336A>T")
+		self.assertAlmostEqual(out["chr7:140753336 c.1799T>A"]["difference"], 0.003)
+		# delins reported one base away from the reference co-ordinate still matches on CDS change
+		self.assertEqual(out["chr7:140753335 c.1798_1799delinsAA"]["sample_variant"], "chr7:140753336AC>TT")
+
+	def test_cds_reference_needs_same_base_change(self):
+		sample = call("chr7:140753336A>C", 0.08, "c.1799T>G")
+		out = list(uom.compare_sample({"chr7:140753336 c.1799T>A": 0.077}, sample, []))
+		self.assertFalse(out[0]["variant_in_sample"])
+
+	def test_cds_reference_needs_nearby_position_and_same_chromosome(self):
+		# same c. change in a different gene
+		sample = {**call("chr7:55174014G>A", 0.1, "c.1799T>A"), **call("chr12:140753336A>T", 0.1, "c.1799T>A")}
+		out = list(uom.compare_sample({"chr7:140753336 c.1799T>A": 0.077}, sample, []))
+		self.assertFalse(out[0]["variant_in_sample"])
+
+	def test_position_only_reference_matches_any_call_at_that_position(self):
+		ref = {"chr7:140753336": 0.077, "chr12:25245347": 0.25}
+		sample = {**call("chr7:140753336A>T", 0.08), **call("chr7:140753337C>T", 0.04)}
+		out = {r["variant"]: r for r in uom.compare_sample(ref, sample, [])}
+		self.assertEqual(out["chr7:140753336"]["sample_variant"], "chr7:140753336A>T")
+		self.assertFalse(out["chr12:25245347"]["variant_in_sample"])
+
+	def test_full_variant_needs_exact_match(self):
+		out = list(uom.compare_sample({"chr7:140453136A>T": 0.077}, call("chr7:140453136A>G", 0.08), []))
+		self.assertFalse(out[0]["variant_in_sample"])
+
+	def test_several_matching_calls_uses_highest_vaf(self):
+		sample = {**call("chr7:140753336A>T", 0.02, "c.1799T>A"), **call("chr7:140753340A>T", 0.07, "c.1799T>A")}
+		with mock.patch("builtins.print"):
+			out = list(uom.compare_sample({"chr7:140753336 c.1799T>A": 0.077}, sample, []))
+		self.assertEqual(out[0]["sample_variant"], "chr7:140753340A>T")
+
+
+class TestMoreReferenceLoaders(unittest.TestCase):
 
 	def test_rna_reference(self):
 		ref = uom.load_reference_variants("reference_standards/RS_rna.txt", "rna_fusions")
@@ -105,7 +170,7 @@ class TestEndToEnd(unittest.TestCase):
 			f.write(text)
 		return path
 
-	def run_main(self, assay, assay_config):
+	def run_main(self, assay, assay_config, extra_args=()):
 		config = {
 			"reference_dir": os.path.join(self.repo, "reference_standards"),
 			"samples_dir": self.dir,
@@ -115,41 +180,56 @@ class TestEndToEnd(unittest.TestCase):
 				archive_run_database_dir="unused")},
 		}
 		config_path = self.write("config.yaml", yaml.safe_dump(config))
-		with mock.patch.object(sys, "argv", ["uom.py", assay, "--config", config_path]), \
+		with mock.patch.object(sys, "argv", ["uom.py", assay, "--config", config_path, *extra_args]), \
 			mock.patch("builtins.print"):
 			uom.main()
 		out = os.path.join(self.dir, "out")
 		return pd.read_csv(os.path.join(out, os.listdir(out)[0]))
 
-	def test_dna_uses_reference_standard_per_sample(self):
+	DNA_CONFIG = {
+		"reference_format": "truq",
+		"default_build": "b38",
+		"reference_standards": {"HD728": "TruQ1_RS_HD728_{build}.txt", "HD730": "TruQ1_RS_HD730_{build}.txt"},
+		"reference_samples": "dna.csv",
+		"variant_file_path": "{base_dir}/{sample_id}_variants.tsv",
+	}
+
+	def write_dna_samples(self, s1_variants):
 		self.write("dna.csv",
 			"sample_id,reference_standard,worksheet,run_id\n"
 			"S1,HD728,WS1,250101_RUN\n"
 			"S2,HD730,WS2,250101_RUN\n")
-		self.write("results/250101_RUN/S1_variants.tsv", "chr\tpos\tref\talt\tvaf\n7\t140453136\tA\tT\t0.08\n")
-		self.write("results/250101_RUN/S2_variants.tsv", "chr\tpos\tref\talt\tvaf\n")
-		out = self.run_main("dna", {
-			"reference_format": "truq",
-			"reference_standards": {"HD728": "TruQ1_RS_HD728.txt", "HD730": "TruQ1_RS_HD730.txt"},
-			"reference_samples": "dna.csv",
-			"variant_file_path": "{base_dir}/{sample_id}_variants.tsv",
-		})
+		header = ("gene\tchr\tpos\tref\talt\tvaf\tdepth\thgvs_p\thgvs_c\tconsequence\texon\talt_reads\t"
+			"in_ntc\tntc_vaf\tntc_depth\tntc_alt_reads\tgnomad_popmax_AF\n")
+		self.write("results/250101_RUN/S1_variants.tsv", header + s1_variants)
+		self.write("results/250101_RUN/S2_variants.tsv", header)
+
+	def test_dna_b38_by_default_with_reference_standard_per_sample(self):
+		self.write_dna_samples(
+			"ARID1A\tchr1\t26697412\tTG\tT\t0.17391304347826086473816076249931938946247100830078125\t69\t"
+			"NP_006006.3:p.Ala339LeufsTer24\tNM_006015.6:c.1015del\tframeshift_variant\t1/20\t12\tFalse\t\t\t\t1.9416700524743646e-05\n"
+			"BRAF\tchr7\t140753336\tA\tT\t0.08\t500\tNP_004324.2:p.Val600Glu\tNM_004333.6:c.1799T>A\tmissense_variant\t15/18\t40\tFalse\t\t\t\t\n")
+		out = self.run_main("dna", self.DNA_CONFIG)
+		self.assertEqual(os.listdir(os.path.join(self.dir, "out")), [f"{pd.Timestamp.now().year}_dna_b38_uom_results.csv"])
 		self.assertEqual(len(out), 28)
 		self.assertEqual(set(out[out.sample_id == "S1"].reference_standard), {"HD728"})
+		braf = out[(out.sample_id == "S1") & (out.variant == "chr7:140753336 c.1799T>A")].iloc[0]
+		self.assertTrue(braf.variant_in_sample)
+		self.assertEqual(braf.sample_variant, "chr7:140753336A>T")
+		self.assertAlmostEqual(braf.difference, 0.003)
+		self.assertEqual(out.variant_in_sample.sum(), 1)
+
+	def test_dna_b37_with_build_option(self):
+		self.write_dna_samples("BRAF\t7\t140453136\tA\tT\t0.08\t500\t\t\t\t\t\t\t\t\t\t\n")
+		out = self.run_main("dna", self.DNA_CONFIG, ["--build", "b37"])
 		braf = out[(out.sample_id == "S1") & (out.variant == "chr7:140453136A>T")].iloc[0]
 		self.assertTrue(braf.variant_in_sample)
-		self.assertAlmostEqual(braf.difference, 0.003)
 		self.assertEqual(out.variant_in_sample.sum(), 1)
 
 	def test_dna_unknown_reference_standard_raises(self):
 		self.write("dna.csv", "sample_id,reference_standard,worksheet,run_id\nS1,HD999,WS1,250101_RUN\n")
 		with self.assertRaises(ValueError):
-			self.run_main("dna", {
-				"reference_format": "truq",
-				"reference_standards": {"HD728": "TruQ1_RS_HD728.txt", "HD730": "TruQ1_RS_HD730.txt"},
-				"reference_samples": "dna.csv",
-				"variant_file_path": "{base_dir}/{sample_id}_variants.tsv",
-			})
+			self.run_main("dna", self.DNA_CONFIG)
 
 	def test_rna_fusions(self):
 		self.write("rna.csv", "sample_id,worksheet,run_id\nSERA1,WS1,250101_RUN\n")

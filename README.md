@@ -23,7 +23,8 @@ Uncertainty of measurement calculations for cancer NGS assays
    ```
    Where assay is one of ctdna, dna, rna
 
-   The full results table is written to `output/<year>/<assay>/<year>_<assay>_uom_results.csv`. VAF difference
+   The full results table is written to `output/<year>/<assay>/<year>_<assay>_uom_results.csv`
+   (for DNA the build is included, e.g. `2026_dna_b38_uom_results.csv`). VAF difference
    stats and sensitivity (with Clopper-Pearson exact 95% CI, overall and per reference standard) are printed to the terminal.
 
 ### Instructions for yearly update
@@ -39,8 +40,18 @@ Uncertainty of measurement calculations for cancer NGS assays
    | Assay | Reference standard | Format (`reference_format`) | Pipeline files compared |
    |-------|--------------------|-----------------------------|-------------------------|
    | ctdna | `rs_ctDNA.csv` (SeraSeq) | `ctdna_csv` - AF% is a percentage | `_variants.tsv` and `_fusion_check.csv` |
-   | dna   | `TruQ1_RS_HD728.txt`, `TruQ1_RS_HD730.txt` | `truq` - VAF is a fraction | `_variants.tsv` only |
+   | dna   | `TruQ1_RS_HD728_b38.txt`, `TruQ1_RS_HD730_b38.txt` (b37 versions kept) | `truq` - layout detected from the file | `_variants.tsv` only |
    | rna   | `RS_rna.txt` (SeraSeq RNA) | `rna_fusions` - no VAF, sensitivity only | `_fusion_check.csv` only |
+
+### DNA genome build
+   - DNA uses the GRCh38 (b38) TruQ files by default (`default_build` in the config)
+   - To check an old sample against the GRCh37 files, run `python uom.py dna --build b37`
+   - The b38 files give a position (e.g. `7:140753336`), the `CDS mutation` (e.g. `c.1799T>A`) and expected AF as a percentage.
+     A reference variant is detected if the sample has a call on the same chromosome whose `hgvs_c` has the same c. change
+     (transcript ignored), within 20 bp of the reference position (`CDS_MATCH_WINDOW` in uom.py), as indel and delins
+     positions can differ slightly from the reference co-ordinate
+   - The call that matched is shown in the `sample_variant` column. If several calls match, the highest VAF is used and a warning printed
+   - The b37 files give position and base change (e.g. `7:140453136A>T`) and VAF as a fraction, so must match exactly
 
 ### Fusion matching
    - A reference fusion is detected when both partner genes match a called fusion, using whole gene names (e.g. `EML4--ALK` is not matched by `KIF5B--ALK`)
