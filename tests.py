@@ -1,287 +1,168 @@
+"""
+Tests for uom.py. Run from the repository directory with:
+	python -m unittest tests.py
+They use the real reference standard files and fake pipeline output in a temporary directory,
+so they do not need access to the results directories on wren.
+"""
+
+import os
+import sys
+import tempfile
 import unittest
+from unittest import mock
+
+import pandas as pd
 import yaml
-import pathlib as pl
-from uom_crm_dna.py import *
-from uom_dna.py import *
-from uom_rna.py import *
 
-dna_config_file = 'config_files/dna_config.yaml'
-rna_config_file = 'config_files/rna_config.yaml'
-
-with open("config_files/test_config.yaml") as config:
-	config = yaml.safe_load(config)
-	dna_path_file = config.get("dna_path_file")
-	rna_path_file = config.get("rna_path_file")
-	crm_path_file = config.get("crm_path_file")
-
-class test_uom_dna(unittest.TestCase):
-
-	def test_dna_config(self):
-		"""
-		Test that config files gives sample and corresponding reference
-		standard in a dictionary
-
-		Output:
-			Sample ID: Corresponding reference standard
-		"""
-
-		with open(dna_config_file) as config:
-			
-			sample, reference = open_config_file(config)
-
-			self.assertEqual(sample, reference)
-
-
-	def if_dna_file_exist(self):
-		"""
-		Gives all filepaths containing samples ID present in config files
-		Only 2022 runs
-		"""
-
-		# Open file with known paths in
-		with open(dna_path_file) as path_file:
-
-			for path in path_file:
-
-				find_paths = pl.Path(path)
-
-				# Check whether all paths have been found
-				self.assertEqual((str(find_paths), find_paths.is_file()), (str(find_paths), True))
-
-
-	def test_positions_basechange_dna(self, samples_dict):
-		"""
-		Position, base change and vaf of each sample is in a dictionary
-		Test one known genomic coordinates and vaf
-		"""
-
-		# Known variant and vaf from example path below:
-		# '/Output/results/220725_A00748_0282_AH7GL5DRK2/Gathered_Results/Database/22M12181_variants.tsv'
-		known_variant_dict = {'chr9:133589309AG': '0.0957'}
-
-		if known_variant_dict in samples_dict:
-
-			self.assertTrue()
-
-			#OR
-
-		self.assertIn(known_variant_dict, samples_dict)
-
-
-	def test_reference_dict_dna(self, reference_variants_dict):
-		"""
-		Position and base change in reference standard are in dictionary
-		For both HD728 and HD730 standard
-		"""
-
-		# Known reference standard file
-		HD728_reference_file = config.get("HD728_reference_file")
-		HD730_reference_file = config.get("HD730_reference_file")
-
-		# Known variant in reference standards
-		HD728_variant = {'chr13:28502634CATG>C': '0.05'}
-		HD730_variant = {'chr55241707G>A': '0.167'}
-
-		if HD728_variant in HD728_reference_file:
-
-				self.assertTrue()
-
-		if HD730_variant in HD730_reference_file:
-
-				self.assertTrue()
-
-				#OR
-
-		self.assertIn(HD728_variant, HD728_reference_file)
-		self.assertIn(HD730_variant, HD730_reference_file)
-
-
-	def split_dna_path_correct(self):
-		"""
-		Test sample ID and run ID have separated
-		"""
-
-		# Known file_path
-		path_to_split = 'Output/results/220725_A00748_0282_AH7GL5DRK2/Gathered_Results/Database/22M12181_variants.tsv'
-
-		# Known sample and run ID
-		example_sample_id = '22M12181'
-		example_run_id = '220725_A00748_0282_AH7GL5DRK2'
-
-		# Deployed code used
-		split_path = path_to_split.split('/')
-		split_sample_id = split_path[6].split('_')
-
-		sample_id = split_sample_id[0]
-		run_id = split_path[3]
-
-		# Check if the IDs from the known and test are equal
-		self.assertEqual(example_sample_id, sample_id, msg = 'Samples are equal')
-		self.assertEqual(example_run_id, run_id, msg = 'Runs are equal')
-
-
-
-class test_uom_crm(unittest.TestCase):
-
-	def if_crm_file_exist(self):
-		"""
-		Gives all filepaths containing samples ID present in config files
-		Only 2022 runs
-		"""
-
-		# Open file with known paths in
-		with open(crm_path_file) as path_file:
-
-			for path in path_file:
-
-				find_paths = pl.Path(path)
-
-				# Check whether all paths have been found
-				self.assertEqual((str(find_paths), find_paths.is_file()), (str(find_paths), True))
-
-
-	def test_positions_basechange_crm(self, samples_dict):
-		"""
-		Position, base change and vaf of each sample is in a dictionary
-		Test one known genomic coordinates and vaf
-		"""
-
-		# Known variant and vaf from example path below:
-		# /Output/results/220624_M00766_0490_000000000-KG36M/NGHS-101X/21M70050/220707_M00766_0493_000000000-KG36J_21M70050_VariantReport.txt
-		known_variant_dict = {'ch1:162724865T>C': '0.252'}
-
-		if known_variant_dict in samples_dict:
-
-			self.assertTrue()
-
-			#OR
-
-			self.assertIn(known_variant_dict, samples_dict)
-
-
-	def split_crm_path_correct(self):
-		"""
-		Test sample ID and run ID have separated
-		"""
-
-		# Known file_path
-		path_to_split = '/Output/results/220624_M00766_0490_000000000-KG36M/NGHS-101X/21M70050/220707_M00766_0493_000000000-KG36J_22M70050_VariantReport.txt'
-
-		# Known sample and run ID
-		example_sample_id = '21M70050'
-		example_run_id = '220624_M00766_0490_000000000-KG36M'
-
-		# Deployed code used
-		split_path = path_to_split.split('/')
-		split_sample_id = split_path[6].split('_')
-
-		sample_id = split_sample_id[4]
-		run_id = split_path[3]
-
-		# Check if the IDs from the known and test are equal
-		self.assertEqual(example_sample_id, sample_id, msg = 'Samples are equal')
-		self.assertEqual(example_run_id, run_id, msg = 'Runs are equal')
-
-
-
-class test_uom_rna(unittest.TestCase):
-
-	def test_rna_config(self):
-		"""
-		Test that config files gives sample and corresponding reference
-		standard in a dictionary
-
-		Output:
-			Sample ID: Corresponding reference standard
-		"""
-
-		with open(rna_config_file) as config:
-			
-			sample, reference = open_config_file(config)
-
-			self.assertEqual(sample, reference)
-
-
-	def if_rna_file_exist(self):
-		"""
-		Gives all filepaths containing samples ID present in config files
-		Only 2022 runs
-		"""
-
-		# Open file with known paths in
-		with open(rna_path_file) as path_file:
-
-			for path in path_file:
-
-				find_paths = pl.Path(path)
-
-				# Check whether all paths have been found
-				self.assertEqual((str(find_paths), find_paths.is_file()), (str(find_paths), True))
-
-
-	def test_positions_basechange_rna(self, samples_dict):
-		"""
-		Fusion of each sample is in a dictionary
-		Test one known fusion
-		"""
-
-		# Known variant and vaf from example path below:
-		# /Output/results/220620_A01771_0050_AH7K37DRX2/Gathered_Results/Database/22M81471_fusion_check.csv
-		known_fusion = 'EGFR-SEPT14'
-
-		if known_fusion in samples_dict:
-
-			self.assertTrue()
-
-			#OR
-
-			self.assertIn(known_variant_dict, samples_dict)
-
-
-	def test_reference_dict_crm(self, reference_variants_dict):
-		"""
-		Fusion in reference standard are in dictionary
-		For both HD728 and HD730 standard
-		"""
-
-		# Known reference standard file
-		with open('RS_rna.txt') as rna_reference_file:
-
-			# Known fusion in reference standards
-			rna_fusion = 'ETV6-NTRK3'
-
-			if rna_fusion in rna_reference_file:
-
-				self.assertTrue()
-		
-				#OR
-
-				self.assertIn(rna_fusion, rna_reference_file)
-
-
-	def split_rna_path_correct(self):
-		"""
-		Test sample ID and run ID have separated
-		"""
-
-		# Known file_path
-		path_to_split = '/Output/results/220620_A01771_0050_AH7K37DRX2/Gathered_Results/Database/22M81471_fusion_check.csv'
-
-		# Known sample and run ID
-		example_sample_id = '22M81471'
-		example_run_id = '220620_A01771_0050_AH7K37DRX2'
-
-		# Deployed code used
-		split_path = path_to_split.split('/')
-		split_sample_id = split_path[6].split('_')
-
-		sample_id = split_sample_id[0]
-		run_id = split_path[3]
-
-		# Check if the IDs from the known and test are equal
-		self.assertEqual(example_sample_id, sample_id, msg = 'Samples are equal')
-		self.assertEqual(example_run_id, run_id, msg = 'Runs are equal')
-
-
-if __name__ == '__main__':
+import uom
+
+
+class TestNaming(unittest.TestCase):
+
+	def test_normalize_variant(self):
+		self.assertEqual(uom.normalize_variant("14:105246551C>T"), "chr14:105246551C>T")
+		self.assertEqual(uom.normalize_variant("chr14:105246551C>T"), "chr14:105246551C>T")
+		self.assertEqual(uom.normalize_variant("GOPC;ROS1--CD74"), "GOPC;ROS1--CD74")
+		self.assertIsNone(uom.normalize_variant(float("nan")))
+
+	def test_fusion_matches_needs_both_partners(self):
+		self.assertTrue(uom.fusion_matches("EML4--ALK", "EML4--ALK"))
+		self.assertFalse(uom.fusion_matches("EML4--ALK", "KIF5B--ALK"))
+
+	def test_fusion_matches_whole_gene_names_only(self):
+		self.assertFalse(uom.fusion_matches("CCDC6--RET", "CCDC6--RETSAT"))
+
+	def test_fusion_matches_alternative_genes_and_orientation(self):
+		self.assertTrue(uom.fusion_matches("CD74--ROS1;GOPC", "CD74--ROS1"))
+		self.assertTrue(uom.fusion_matches("GOPC;ROS1--CD74", "CD74--GOPC;ROS1"))
+
+	def test_intragenic_event(self):
+		self.assertTrue(uom.fusion_matches("EGFR--EGFR", "EGFR--EGFR"))
+		self.assertFalse(uom.fusion_matches("EGFR--EGFR", "EGFR--SEPT14"))
+
+
+class TestReferenceLoaders(unittest.TestCase):
+
+	def test_ctdna_reference(self):
+		ref = uom.load_reference_variants("reference_standards/rs_ctDNA.csv", "ctdna_csv")
+		self.assertEqual(ref["chr14:105246551C>T"], 0.0049)
+		self.assertIsNone(ref["chr17:41245586CT>C"])
+		self.assertIn("GOPC;ROS1--CD74", ref)
+
+	def test_truq_reference(self):
+		ref = uom.load_reference_variants("reference_standards/TruQ1_RS_HD728.txt", "truq")
+		self.assertEqual(len(ref), 14)
+		self.assertEqual(ref["chr7:140453136A>T"], 0.077)
+		self.assertEqual(ref["chr13:28592634CATG>C"], 0.05)
+
+	def test_rna_reference(self):
+		ref = uom.load_reference_variants("reference_standards/RS_rna.txt", "rna_fusions")
+		self.assertEqual(len(ref), 18)
+		self.assertIn("CCDC6--RET", ref)
+		self.assertIn("CD74--ROS1;GOPC", ref)
+		self.assertIn("AC016683.6;PAX8--PPARG", ref)
+		self.assertIn("EGFR--EGFR", ref)
+		self.assertTrue(all(v is None for v in ref.values()))
+
+	def test_missing_reference_raises(self):
+		with self.assertRaises(FileNotFoundError):
+			uom.load_reference_variants("reference_standards/does_not_exist.csv")
+
+
+class TestBuildFilePath(unittest.TestCase):
+
+	config = {
+		"name": "dna",
+		"variant_file_path": "{base_dir}/{sample_id}_variants.tsv",
+		"newer_run_database_dir": "/new/{run_str}",
+		"archive_run_database_dir": "/archive/{year}/{month}/{run_str}",
+	}
+
+	def test_archive_and_newer(self):
+		self.assertEqual(uom.build_file_path(self.config, "230612_X", "S1"), ("/archive/2023/06/230612_X/S1_variants.tsv", None))
+		self.assertEqual(uom.build_file_path(self.config, "250101_X", "S1"), ("/new/250101_X/S1_variants.tsv", None))
+
+	def test_cutoff_is_configurable(self):
+		config = dict(self.config, newer_run_cutoff=2212)
+		self.assertEqual(uom.build_file_path(config, "230612_X", "S1")[0], "/new/230612_X/S1_variants.tsv")
+
+
+class TestEndToEnd(unittest.TestCase):
+	"""Run main() against fake pipeline output in a temporary directory."""
+
+	def setUp(self):
+		self.tmp = tempfile.TemporaryDirectory()
+		self.dir = self.tmp.name
+		self.repo = os.path.dirname(os.path.abspath(__file__))
+
+	def tearDown(self):
+		self.tmp.cleanup()
+
+	def write(self, relpath, text):
+		path = os.path.join(self.dir, relpath)
+		os.makedirs(os.path.dirname(path), exist_ok=True)
+		with open(path, "w") as f:
+			f.write(text)
+		return path
+
+	def run_main(self, assay, assay_config):
+		config = {
+			"reference_dir": os.path.join(self.repo, "reference_standards"),
+			"samples_dir": self.dir,
+			"output_dir": os.path.join(self.dir, "out"),
+			"assays": {assay: dict(assay_config, name=assay,
+				newer_run_database_dir=os.path.join(self.dir, "results", "{run_str}"),
+				archive_run_database_dir="unused")},
+		}
+		config_path = self.write("config.yaml", yaml.safe_dump(config))
+		with mock.patch.object(sys, "argv", ["uom.py", assay, "--config", config_path]), \
+			mock.patch("builtins.print"):
+			uom.main()
+		out = os.path.join(self.dir, "out")
+		return pd.read_csv(os.path.join(out, os.listdir(out)[0]))
+
+	def test_dna_uses_reference_standard_per_sample(self):
+		self.write("dna.csv",
+			"sample_id,reference_standard,worksheet,run_id\n"
+			"S1,HD728,WS1,250101_RUN\n"
+			"S2,HD730,WS2,250101_RUN\n")
+		self.write("results/250101_RUN/S1_variants.tsv", "chr\tpos\tref\talt\tvaf\n7\t140453136\tA\tT\t0.08\n")
+		self.write("results/250101_RUN/S2_variants.tsv", "chr\tpos\tref\talt\tvaf\n")
+		out = self.run_main("dna", {
+			"reference_format": "truq",
+			"reference_standards": {"HD728": "TruQ1_RS_HD728.txt", "HD730": "TruQ1_RS_HD730.txt"},
+			"reference_samples": "dna.csv",
+			"variant_file_path": "{base_dir}/{sample_id}_variants.tsv",
+		})
+		self.assertEqual(len(out), 28)
+		self.assertEqual(set(out[out.sample_id == "S1"].reference_standard), {"HD728"})
+		braf = out[(out.sample_id == "S1") & (out.variant == "chr7:140453136A>T")].iloc[0]
+		self.assertTrue(braf.variant_in_sample)
+		self.assertAlmostEqual(braf.difference, 0.003)
+		self.assertEqual(out.variant_in_sample.sum(), 1)
+
+	def test_dna_unknown_reference_standard_raises(self):
+		self.write("dna.csv", "sample_id,reference_standard,worksheet,run_id\nS1,HD999,WS1,250101_RUN\n")
+		with self.assertRaises(ValueError):
+			self.run_main("dna", {
+				"reference_format": "truq",
+				"reference_standards": {"HD728": "TruQ1_RS_HD728.txt", "HD730": "TruQ1_RS_HD730.txt"},
+				"reference_samples": "dna.csv",
+				"variant_file_path": "{base_dir}/{sample_id}_variants.tsv",
+			})
+
+	def test_rna_fusions(self):
+		self.write("rna.csv", "sample_id,worksheet,run_id\nSERA1,WS1,250101_RUN\n")
+		self.write("results/250101_RUN/SERA1_fusion_check.csv", "fusion,reads\nEML4--ALK,100\nKIF5B--RET,50\n")
+		out = self.run_main("rna", {
+			"reference_format": "rna_fusions",
+			"reference_standards": "RS_rna.txt",
+			"reference_samples": "rna.csv",
+			"fusion_file_path": "{base_dir}/{sample_id}_fusion_check.csv",
+		})
+		detected = set(out[out.variant_in_sample].variant)
+		self.assertEqual(detected, {"EML4--ALK", "KIF5B--RET"})
+
+
+if __name__ == "__main__":
 	unittest.main()

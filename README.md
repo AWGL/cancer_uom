@@ -23,10 +23,33 @@ Uncertainty of measurement calculations for cancer NGS assays
    ```
    Where assay is one of ctdna, dna, rna
 
+   The full results table is written to `output/<year>/<assay>/<year>_<assay>_uom_results.csv`. VAF difference
+   stats and sensitivity (with Clopper-Pearson exact 95% CI, overall and per reference standard) are printed to the terminal.
+
 ### Instructions for yearly update
    Run the following for instructions
    ```
    python uom.py -h
+   ```
+   - Add the year's runs to the samples CSV for each assay in `reference_samples/` (columns `sample_id`, `worksheet`, `run_id`)
+   - DNA samples also need a `reference_standard` column (`HD728` or `HD730`), which chooses which TruQ file each sample is compared against
+   - If a pipeline's output directory changed during the year, update `newer_run_cutoff` (YYMM) and the directory paths for that assay in the config
+
+### Per assay setup
+   | Assay | Reference standard | Format (`reference_format`) | Pipeline files compared |
+   |-------|--------------------|-----------------------------|-------------------------|
+   | ctdna | `rs_ctDNA.csv` (SeraSeq) | `ctdna_csv` - AF% is a percentage | `_variants.tsv` and `_fusion_check.csv` |
+   | dna   | `TruQ1_RS_HD728.txt`, `TruQ1_RS_HD730.txt` | `truq` - VAF is a fraction | `_variants.tsv` only |
+   | rna   | `RS_rna.txt` (SeraSeq RNA) | `rna_fusions` - no VAF, sensitivity only | `_fusion_check.csv` only |
+
+### Fusion matching
+   - A reference fusion is detected when both partner genes match a called fusion, using whole gene names (e.g. `EML4--ALK` is not matched by `KIF5B--ALK`)
+   - Alternative genes separated by `;` (e.g. `CD74--ROS1;GOPC`) match any of the listed genes, and partner order is not enforced
+   - RNA reference names like `CCDC6-RET` are converted to the pipeline's `CCDC6--RET` format. Single gene entries (EGFR exon deletion, MET exon 14 skipping) become `EGFR--EGFR` / `MET--MET` - check how the pipeline reports these and amend if needed
+
+### Tests
+   ```
+   python -m unittest tests.py
    ```
 
 ### Sera seq ctDNA control variant list
@@ -48,5 +71,5 @@ Uncertainty of measurement calculations for cancer NGS assays
 ### Troubleshooting missing paths
    - Check the information in the reference samples file is correct.
    - ```ls``` the filepath printed to the terminal. If no file is found:
-      - find the true path and add a corresponding entry to the relevant config section
-      - and add an elif rule to the build_file_path function following the existing assay_config.get() convention 
+      - find the true path and update `newer_run_database_dir` / `archive_run_database_dir` / `newer_run_cutoff` in the relevant config section
+      - if a single run needs a one-off path, add an elif rule to the build_file_path function following the existing `240718_database_dir` convention

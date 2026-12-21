@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 
+"""
+Uncertainty of measurement for the TSO500 ctDNA, DNA and RNA assays.
+
+usage: python uom.py <assay> [-h] [--config CONFIG] [--rs RS] [--samples SAMPLES] [--out OUT]
+use help flag for more info
+"""
+
 import argparse
-from itertools import count
+import csv
 import os
 
 import numpy as np
@@ -9,77 +16,137 @@ import pandas as pd
 import yaml
 from scipy.stats import binomtest
 
-"""
-usage: python uom_ctdna.py [-h] [--config CONFIG] [--rs RS] [--samples SAMPLES] [--out OUT]
-use help flag for more info
-"""
+
+DEFAULT_NEWER_RUN_CUTOFF = 2404
+
+
+###########################
+###  File paths         ###
+###########################
 
 def build_file_path(assay_config, run_id, sample_id):
-	"""Return correct variant file path for given run_id and sample_id."""
+	"""
+	Return (variant_file, fusion_file) for a given run_id and sample_id.
+	Either is None if the assay config has no template for it (e.g. no fusions for DNA, no variants for RNA).
+	"""
 	assay_name = assay_config.get("name")
 	run_str = str(run_id)
 	try:
 		numeric_part = int(run_str[:4])
 	except ValueError:
 		numeric_part = 0
+	cutoff = int(assay_config.get("newer_run_cutoff", DEFAULT_NEWER_RUN_CUTOFF))
 
-	if "240718" in run_str and assay_name == "ctdna":
-		base_dir = assay_config.get("240718_database_dir").format(run_str=run_str)
-	elif numeric_part > 2404:
-		base_dir = assay_config.get("newer_run_database_dir").format(run_str=run_str)
+	if "240718" in run_str and assay_name == "ctdna" and assay_config.get("240718_database_dir"):
+		base_dir = assay_config["240718_database_dir"].format(run_str=run_str)
+	elif numeric_part > cutoff:
+		base_dir = assay_config["newer_run_database_dir"].format(run_str=run_str)
 	else:
 		year = 2000 + int(run_str[:2])
 		month = run_str[2:4]
-		base_dir = assay_config.get("archive_run_database_dir").format(year=year, month=month, run_str=run_str)
-	
-	variant_file = assay_config.get("variant_file_path").format(base_dir=base_dir, sample_id=sample_id)
-	fusion_file = assay_config.get("fusion_file_path").format(base_dir=base_dir, sample_id=sample_id)
+		base_dir = assay_config["archive_run_database_dir"].format(year=year, month=month, run_str=run_str)
+
+	variant_template = assay_config.get("variant_file_path")
+	fusion_template = assay_config.get("fusion_file_path")
+	variant_file = variant_template.format(base_dir=base_dir, sample_id=sample_id) if variant_template else None
+	fusion_file = fusion_template.format(base_dir=base_dir, sample_id=sample_id) if fusion_template else None
 	return variant_file, fusion_file
 
 
+def require_file(path, description):
+	"""Raise a clear error if a required input file is missing."""
+	if not path or not os.path.isfile(path):
+		raise FileNotFoundError(f"{description} does not exist: {path}")
+
+
+###########################
+###  Variant naming     ###
+###########################
+
 def normalize_variant(variant_str):
-	"""Normalize variant like '14:105246551C>T' -> 'chr14:105246551C>T'."""
+	"""Normalize variant like '14:105246551C>T' -> 'chr14:105246551C>T'. Fusions are returned as-is."""
 	if pd.isna(variant_str):
 		return None
 	variant_str = str(variant_str).strip()
+	if not variant_str:
+		return None
 	if "--" in variant_str:
-		# fusion, return as-is
 		return variant_str
 	if not variant_str.startswith("chr"):
 		variant_str = "chr" + variant_str
 	return variant_str
 
 
-def load_reference_variants(rs_path):
-	"""Load rs_ctDNA.csv → dict of {variant: ref_vaf}, tolerant of column name variations."""
-	
-	try:
-		os.path.exists(rs_path)
-		print(f"Reference file exists        : {rs_path}")
-	except FileNotFoundError:
-		print(f"Reference file does not exist: {rs_path}")
+def fusion_partners(fusion_name):
+	"""
+	Split a fusion name into (5' genes, 3' genes).
+	Each side may list alternative genes separated by ';', e.g. 'GOPC;ROS1--CD74'.
+	"""
+	left, _, right = str(fusion_name).partition("--")
+	split_side = lambda side: frozenset(g.strip().upper() for g in side.split(";") if g.strip())
+	return split_side(left), split_side(right)
 
+
+def fusion_matches(reference_fusion, called_fusion):
+	"""
+	True if both partners of the reference fusion are found in the called fusion, matching whole gene names.
+	Orientation is not enforced, as reference standards and the pipeline do not always list partners in the same order.
+	"""
+	ref_left, ref_right = fusion_partners(reference_fusion)
+	called_left, called_right = fusion_partners(called_fusion)
+	if not (ref_left and ref_right and called_left and called_right):
+		return False
+	same_order = bool(ref_left & called_left) and bool(ref_right & called_right)
+	swapped = bool(ref_left & called_right) and bool(ref_right & called_left)
+	return same_order or swapped
+
+
+###########################
+###  Reference loaders  ###
+###########################
+
+def load_ctdna_reference(rs_path):
+	"""
+	Load a SeraSeq-style CSV (e.g. rs_ctDNA.csv) with 'VCF_description' and 'AF%' columns.
+	AF% is a percentage and is converted to a fraction. Returns {variant: ref_vaf}.
+	"""
 	df = pd.read_csv(rs_path)
-	# Normalize column names for easy matching
 	df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
 
-	# find VCF_description (variant) column
 	vcf_col = next((c for c in df.columns if "vcf" in c and "desc" in c), None)
-	# find AF% column
 	af_col = next((c for c in df.columns if "af" in c), None)
 
 	if vcf_col is None:
 		raise ValueError(f"Couldn't find 'VCF_description'-like column in {rs_path}")
 	if af_col is None:
-		print("⚠️ Warning: no AF column found, using 0 for all VAFs")
-		df["af_dummy"] = None
-		af_col = "af_dummy"
+		print(f"⚠️ Warning: no AF column found in {rs_path}, reference VAFs will be empty")
 
 	ref_dict = {}
 	for _, row in df.iterrows():
 		variant = normalize_variant(row[vcf_col])
 		try:
-			vaf = np.round(float(row[af_col]) / 100, 5)
+			vaf = np.round(float(row[af_col]) / 100, 5) if af_col else None
+		except (ValueError, TypeError):
+			vaf = None
+		if variant:
+			ref_dict[variant] = None if vaf is None or np.isnan(vaf) else vaf
+	return ref_dict
+
+
+def load_truq_reference(rs_path):
+	"""
+	Load a Horizon TruQ reference file (e.g. TruQ1_RS_HD728.txt): tab separated, no header.
+	Columns used: 4 = chromosome, 5 = position and base change, 8 = expected VAF as a fraction.
+	Returns {variant: ref_vaf}.
+	"""
+	df = pd.read_csv(rs_path, sep="\t", header=None, dtype=str, quoting=csv.QUOTE_NONE)
+	ref_dict = {}
+	for _, row in df.iterrows():
+		if pd.isna(row[3]) or pd.isna(row[4]):
+			continue
+		variant = normalize_variant(f"{row[3].strip()}:{row[4].strip()}")
+		try:
+			vaf = np.round(float(row[7]), 5)
 		except (ValueError, TypeError):
 			vaf = None
 		if variant:
@@ -87,25 +154,71 @@ def load_reference_variants(rs_path):
 	return ref_dict
 
 
+def load_rna_fusion_reference(rs_path):
+	"""
+	Load an RNA fusion reference file (e.g. RS_rna.txt): tab separated, fusion name in the first column.
+	Names are converted to the pipeline's 'GENE1--GENE2' format. Single gene entries
+	(intragenic events such as EGFR exon deletion, MET exon 14 skipping) become 'GENE--GENE'.
+	Returns {fusion: None} as there is no expected VAF.
+	"""
+	df = pd.read_csv(rs_path, sep="\t", dtype=str, quoting=csv.QUOTE_NONE)
+	ref_dict = {}
+	for name in df.iloc[:, 0].dropna():
+		name = str(name).strip()
+		if not name:
+			continue
+		if "--" in name:
+			fusion = name
+		elif "-" in name:
+			left, right = name.split("-", 1)
+			fusion = f"{left}--{right}"
+		else:
+			fusion = f"{name}--{name}"
+		ref_dict[fusion] = None
+	return ref_dict
+
+
+REFERENCE_LOADERS = {
+	"ctdna_csv": load_ctdna_reference,
+	"truq": load_truq_reference,
+	"rna_fusions": load_rna_fusion_reference,
+}
+
+
+def load_reference_variants(rs_path, reference_format="ctdna_csv"):
+	"""Load a reference standard file using the loader for its format. Returns {variant: ref_vaf}."""
+	require_file(rs_path, "Reference standards file")
+	if reference_format not in REFERENCE_LOADERS:
+		raise ValueError(f"Unknown reference_format '{reference_format}', expected one of {list(REFERENCE_LOADERS)}")
+	print(f"Reference file               : {rs_path}")
+	return REFERENCE_LOADERS[reference_format](rs_path)
+
+
+###########################
+###  Sample loaders     ###
+###########################
+
 def load_sample_variants(variant_path):
 	"""Load one *_variants.tsv file → dict {variant: sample_vaf}."""
-	
+
 	if not os.path.exists(variant_path):
-		print(f"variant path does not exist : {variant_path}")
+		print(f"variant path does not exist  : {variant_path}")
 		return {}
-	
+
 	try:
 		df = pd.read_csv(variant_path, sep="\t", dtype=str)
-	except (FileNotFoundError, pd.errors.EmptyDataError):
+	except pd.errors.EmptyDataError:
 		return {}
 
 	if not {"chr", "pos", "ref", "alt", "vaf"}.issubset(df.columns):
-		raise ValueError(f"{variant_path} must contain 'chr', 'pos', 'ref', 'alt', and 'vaf' columns")
+		raise ValueError(
+			f"{variant_path} must contain 'chr', 'pos', 'ref', 'alt', and 'vaf' columns, found: {list(df.columns)}"
+		)
 
 	df = df.dropna(subset=["chr", "pos", "ref", "alt", "vaf"])
 	variants = {}
 	for _, r in df.iterrows():
-		variant = f"{r['chr']}:{r['pos']}{r['ref']}>{r['alt']}"
+		variant = normalize_variant(f"{r['chr']}:{r['pos']}{r['ref']}>{r['alt']}")
 		try:
 			vaf = np.round(float(r["vaf"]), 5)
 		except (ValueError, TypeError):
@@ -115,164 +228,224 @@ def load_sample_variants(variant_path):
 
 
 def load_fusion_names(fusion_path):
-	"""Load all fusions from *_fusion_check.tsv as a list of strings."""
+	"""Load all fusions ('GENE1--GENE2') from a *_fusion_check.csv as a list of strings."""
 
 	if not os.path.exists(fusion_path):
-		print(f"fusion path does not exist  : {fusion_path}")
+		print(f"fusion path does not exist   : {fusion_path}")
 		return []
 
 	try:
 		df = pd.read_csv(fusion_path, sep=",", dtype=str)
-	except (FileNotFoundError, pd.errors.EmptyDataError):
+	except pd.errors.EmptyDataError:
 		return []
 
-	fusions = []
-	for val in df['fusion'].dropna():
-		if "--" in str(val):
-			fusions.append(str(val).strip())
-	return fusions
+	# Use the 'fusion' column if present, otherwise assume the fusion name is the first column
+	if "fusion" in df.columns:
+		values = df["fusion"]
+	else:
+		df = pd.read_csv(fusion_path, sep=",", dtype=str, header=None)
+		values = df.iloc[:, 0]
+
+	return [str(v).strip() for v in values.dropna() if "--" in str(v)]
+
+
+###########################
+###  Comparison         ###
+###########################
+
+def compare_sample(ref_variants, sample_variants, sample_fusions):
+	"""Compare one sample against its reference standard. Yields one result dict per reference variant."""
+	for variant, ref_vaf in ref_variants.items():
+		if "--" in variant:
+			yield {
+				"variant": variant,
+				"reference_vaf": ref_vaf,
+				"sample_vaf": None,
+				"difference": None,
+				"percent_difference": None,
+				"variant_in_sample": any(fusion_matches(variant, f) for f in sample_fusions),
+			}
+			continue
+
+		sample_vaf = sample_variants.get(variant)
+		if sample_vaf is not None and ref_vaf is not None:
+			diff = np.round(sample_vaf - ref_vaf, 5)
+			pct_diff = np.round((diff / ref_vaf * 100) if ref_vaf != 0 else 0, 3)
+		else:
+			diff = pct_diff = None
+
+		yield {
+			"variant": variant,
+			"reference_vaf": ref_vaf,
+			"sample_vaf": sample_vaf,
+			"difference": diff,
+			"percent_difference": pct_diff,
+			"variant_in_sample": variant in sample_variants,
+		}
+
+
+def print_sensitivity(label, detected):
+	"""Print detected/total and the Clopper-Pearson exact 95% CI for a boolean series."""
+	total = int(detected.count())
+	found = int(detected.sum())
+	if total == 0:
+		print(f"{label}: no reference variants to assess")
+		return
+	ci = binomtest(found, total).proportion_ci(confidence_level=0.95, method="exact")
+	print(f"{label}: {found}/{total} detected, sensitivity {found / total:.4f}, 95% CI ({ci.low:.4f}, {ci.high:.4f})")
+
+
+def summarise(out_df):
+	"""Print VAF difference stats (if any) and sensitivity, overall and per reference standard."""
+	group_cols = ["Assay", "reference_standard"]
+
+	diffs = out_df.dropna(subset=["difference"])
+	if not diffs.empty:
+		summary = diffs.groupby(group_cols).agg(
+			Difference_Average=("difference", "mean"),
+			Difference_Maximum=("difference", "max"),
+			Difference_Minimum=("difference", "min"),
+			Pct_Difference_Average=("percent_difference", "mean"),
+			Pct_Difference_Maximum=("percent_difference", "max"),
+			Pct_Difference_Minimum=("percent_difference", "min"),
+		).reset_index()
+		summary = summary.round({
+			"Difference_Average": 5,
+			"Difference_Maximum": 4,
+			"Difference_Minimum": 4,
+			"Pct_Difference_Average": 3,
+			"Pct_Difference_Maximum": 2,
+			"Pct_Difference_Minimum": 2,
+		})
+		print(summary.to_string(index=False))
+	else:
+		print("No VAF differences to summarise (no reference VAFs, or no variants detected)")
+
+	print("\nSensitivity (Clopper-Pearson exact 95% CI)")
+	detected = out_df["variant_in_sample"].astype(bool)
+	print_sensitivity("Overall", detected)
+	if out_df["reference_standard"].nunique() > 1:
+		for rs_name, group in out_df.groupby("reference_standard"):
+			print_sensitivity(f"  {rs_name}", group["variant_in_sample"].astype(bool))
+
+
+###########################
+###  Programme          ###
+###########################
+
+def resolve_reference_files(config, assay_config, rs_override):
+	"""
+	Return {reference_standard_name: path}.
+	The assay's 'reference_standards' config is either one filename, or a mapping of
+	reference standard name -> filename (DNA, where each sample uses HD728 or HD730).
+	"""
+	if rs_override:
+		return {os.path.splitext(os.path.basename(rs_override))[0]: rs_override}
+
+	reference_dir = config.get("reference_dir", "")
+	rs_config = assay_config.get("reference_standards")
+	if isinstance(rs_config, dict):
+		return {name: os.path.join(reference_dir, filename) for name, filename in rs_config.items()}
+	return {os.path.splitext(rs_config)[0]: os.path.join(reference_dir, rs_config)}
+
+
+def reference_for_sample(srow, references):
+	"""Pick which reference standard a sample row is compared against."""
+	if len(references) == 1:
+		return next(iter(references))
+	rs_name = srow.get("reference_standard")
+	if pd.isna(rs_name) or not str(rs_name).strip():
+		# fall back to the sample_id, in case the sample is named after its reference standard (e.g. HD728)
+		rs_name = srow["sample_id"]
+	rs_name = str(rs_name).strip()
+	if rs_name not in references:
+		raise ValueError(
+			f"Sample {srow['sample_id']} (run {srow['run_id']}): reference standard '{rs_name}' "
+			f"is not one of {list(references)}. Set the 'reference_standard' column in the samples CSV."
+		)
+	return rs_name
 
 
 def main():
-	# Arguments
 	parser = argparse.ArgumentParser(
 		description=
-		"Compare reference variants with sample variants. \n\n"
-		"- Reference variants csv must have columns 'AF%' and 'VCF_description' - see reference_standards/rs_ctDNA.csv\n"
-		"- Samples csv must have columns 'sample_id', 'worksheet' and 'run_id' - see reference_samples/ctdna.csv\n\n"
-		"Sensitivity summary stats printed to terminal, full variants table saved to /output/<year>/<year>_<assay>_uom.csv",
+		"Compare reference variants with sample variants.\n\n"
+		"Reference standard formats (set per assay with 'reference_format' in the config):\n"
+		"- ctdna_csv:   CSV with columns 'AF%' and 'VCF_description' - see reference_standards/rs_ctDNA.csv\n"
+		"- truq:        Horizon TruQ tab separated file, no header - see reference_standards/TruQ1_RS_HD728.txt\n"
+		"- rna_fusions: tab separated, fusion name in first column - see reference_standards/RS_rna.txt\n\n"
+		"Samples csv must have columns 'sample_id', 'worksheet' and 'run_id' - see reference_samples/ctdna.csv\n"
+		"For DNA it also needs 'reference_standard' (HD728 or HD730) - see reference_samples/dna.csv\n\n"
+		"Summary stats printed to terminal, full variants table saved to output/<year>/<assay>/<year>_<assay>_uom_results.csv",
 		formatter_class=argparse.RawTextHelpFormatter
-		)
+	)
 	parser.add_argument("assay", choices=["ctdna", "dna", "rna"], help="Assay type, required")
 	parser.add_argument("--config", default="config/config_wren.yaml", help="YAML config file")
-	parser.add_argument("--rs", help="Reference variants CSV (rs_ctDNA.csv)")
-	parser.add_argument("--samples", help="Samples CSV (reference_samples.csv)")
+	parser.add_argument("--rs", help="Reference standards file, overrides the config (used for every sample)")
+	parser.add_argument("--samples", help="Samples CSV, overrides the config")
 	parser.add_argument("--out", help="Output directory")
 	args = parser.parse_args()
 
+	require_file(args.config, "Config file")
 	with open(args.config, "r") as f:
 		config = yaml.safe_load(f)
 
 	year = pd.Timestamp.now().year
+	assay_config = config.get("assays", {}).get(args.assay)
+	if assay_config is None:
+		raise ValueError(f"No '{args.assay}' section under 'assays' in {args.config}")
 
-	# get the part of the config for the chosen assay
-	assay_config = config.get("assays").get(args.assay)
-
-	if args.rs is None:
-		args.rs = assay_config.get("reference_standards")
 	if args.samples is None:
-		args.samples = assay_config.get("reference_samples")
+		args.samples = os.path.join(config.get("samples_dir", ""), assay_config.get("reference_samples"))
+	require_file(args.samples, "Reference samples file")
+
+	reference_format = assay_config.get("reference_format", "ctdna_csv")
+	reference_files = resolve_reference_files(config, assay_config, args.rs)
+	references = {
+		name: load_reference_variants(path, reference_format)
+		for name, path in reference_files.items()
+	}
+
 	if args.out is None:
-		output_dir = config.get("output_dir").format(year=year, assay=args.assay)
-		# make year subdirectory if it doesn't exist
-		os.makedirs(output_dir, exist_ok=True)
-		args.out = os.path.join(output_dir)
+		args.out = config.get("output_dir").format(year=year, assay=args.assay)
+	os.makedirs(args.out, exist_ok=True)
 
-	if not os.path.exists(args.config):
-		return FileNotFoundError(f"Config file does not exist: {args.config}")
-	if not os.path.exists(args.samples):
-		return FileNotFoundError(f"Reference samples file does not exist: {args.samples}")
-	if not os.path.exists(args.rs):
-		return FileNotFoundError(f"Reference standards file does not exist: {args.rs}")
-
-	# Load data
-	ref_variants = load_reference_variants(args.rs)
-	samples_df = pd.read_csv(args.samples)
-
+	samples_df = pd.read_csv(args.samples, encoding="utf-8-sig")
+	samples_df.columns = [c.strip() for c in samples_df.columns]
 	if not {"run_id", "sample_id"}.issubset(samples_df.columns):
 		raise ValueError(f"{args.samples} must contain 'run_id' and 'sample_id' columns")
 
-	worksheet_col = "worksheet" if "worksheet" in samples_df.columns else None
-
 	results = []
-
 	for _, srow in samples_df.iterrows():
-		run_id = str(srow["run_id"])
-		sample_id = str(srow["sample_id"])
-		worksheet = srow[worksheet_col] if worksheet_col else ""
-		
-		fusion_path_list = []
+		run_id = str(srow["run_id"]).strip()
+		sample_id = str(srow["sample_id"]).strip()
+		worksheet = srow.get("worksheet", "")
+		rs_name = reference_for_sample(srow, references)
 
 		variant_path, fusion_path = build_file_path(assay_config, run_id, sample_id)
-		sample_variants = load_sample_variants(variant_path)
-		sample_fusions = load_fusion_names(fusion_path)
+		sample_variants = load_sample_variants(variant_path) if variant_path else {}
+		sample_fusions = load_fusion_names(fusion_path) if fusion_path else []
 
-		for variant, ref_vaf in ref_variants.items():
-			# Handle fusion differently
-			if "--" in variant:
-				variant_in_sample = any(part in f for f in sample_fusions for part in variant.split("--"))
-				results.append({
-					"run_id": run_id,
-					"worksheet": worksheet,
-					"sample_id": sample_id,
-					"variant": variant,
-					"reference_vaf": ref_vaf,
-					"sample_vaf": None,
-					"difference": None,
-					"percent_difference": None,
-					"variant_in_sample": variant_in_sample
-				})
-				continue
-			
-			# SNV/indel path
-			sample_vaf = sample_variants.get(variant)
-			if sample_vaf is not None and ref_vaf is not None:
-				diff = np.round(sample_vaf - ref_vaf, 5)
-				pct_diff = np.round((diff / ref_vaf * 100) if ref_vaf != 0 else 0, 3)
-			else:
-				diff = pct_diff = None
-
-			variant_in_sample = any(variant in f for f in sample_variants)
+		for result in compare_sample(references[rs_name], sample_variants, sample_fusions):
 			results.append({
 				"run_id": run_id,
 				"worksheet": worksheet,
 				"sample_id": sample_id,
-				"variant": variant,
-				"reference_vaf": ref_vaf,
-				"sample_vaf": sample_vaf,
-				"difference": diff,
-				"percent_difference": pct_diff,
-				"variant_in_sample": variant_in_sample
+				"reference_standard": rs_name,
+				**result,
 			})
 
 	out_df = pd.DataFrame(results)
-	filename = f"{year}_{args.assay}_uom_results.csv"
-	filepath = os.path.join(args.out, filename)
+	filepath = os.path.join(args.out, f"{year}_{args.assay}_uom_results.csv")
 	out_df.to_csv(filepath, index=False)
-	print(f"✅ Wrote {len(out_df)} rows to {filepath}")
-	
-	# Group by Assay and calculate stats
-	out_df['Assay'] = args.assay
-	summary = out_df.groupby('Assay').agg(
-		Difference_Average=('difference', 'mean'),
-		Difference_Maximum=('difference', 'max'),
-		Difference_Minimum=('difference', 'min'),
-		Pct_Difference_Average=('percent_difference', 'mean'),
-		Pct_Difference_Maximum=('percent_difference', 'max'),
-		Pct_Difference_Minimum=('percent_difference', 'min')
-	).reset_index()
+	print(f"✅ Wrote {len(out_df)} rows to {filepath}\n")
 
-	# Optional: format numbers
-	summary = summary.round({
-		'Difference_Average': 5,
-		'Difference_Maximum': 4,
-		'Difference_Minimum': 4,
-		'Pct_Difference_Average': 3,
-		'Pct_Difference_Maximum': 2,
-		'Pct_Difference_Minimum': 2
-	})
+	if out_df.empty:
+		print("No results to summarise")
+		return
+	out_df["Assay"] = args.assay
+	summarise(out_df)
 
-	# Display the summary table
-	print(summary)
-	
-	# Summary of boolean column
-	sensitivity_summary = out_df['variant_in_sample'].value_counts(normalize=False)
-	test = binomtest(
-		sensitivity_summary.get(True, 0),
-		sensitivity_summary.sum(),
-		)
-	print(f"Summary of Clopper-Pearson exact test:\n{test}")
-	print(f"95% CI for Sensitivity: {test.proportion_ci(confidence_level=0.95, method='exact')}")
 
 if __name__ == "__main__":
 	main()
