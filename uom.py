@@ -9,6 +9,7 @@ use help flag for more info
 
 import argparse
 import csv
+import gzip
 import os
 import re
 from typing import NamedTuple, Optional
@@ -40,11 +41,13 @@ class SampleFusion(NamedTuple):
 
 
 class SampleCall(NamedTuple):
-	"""One variant from a sample's *_variants.tsv."""
+	"""One variant from a sample's *_variants.tsv or annotated VCF."""
 	chrom: str
 	pos: int
 	vaf: float
-	cds: Optional[str]  # c. change without the transcript, e.g. 'c.1799T>A', or None if the file has no hgvs_c
+	# c. changes without the transcript, e.g. {'c.1799T>A'}. Empty if the file has no HGVS c. annotation.
+	# A VCF can have several (one per transcript annotated by VEP)
+	cds: frozenset = frozenset()
 
 
 ###########################
@@ -75,7 +78,12 @@ def build_file_path(assay_config, run_id, sample_id):
 
 	variant_template = assay_config.get("variant_file_path")
 	fusion_template = assay_config.get("fusion_file_path")
-	variant_file = variant_template.format(base_dir=base_dir, sample_id=sample_id) if variant_template else None
+
+	# Runs up to vcf_run_cutoff (YYMM) use the annotated VCF, as *_variants.tsv had out of panel variants filtered out
+	vcf_template = assay_config.get("vcf_file_path")
+	if vcf_template and numeric_part <= int(assay_config.get("vcf_run_cutoff", 0)):
+		variant_template = vcf_template
+	variant_file = variant_template.format(base_dir=base_dir, run_str=run_str, sample_id=sample_id) if variant_template else None
 	fusion_file = fusion_template.format(base_dir=base_dir, sample_id=sample_id) if fusion_template else None
 	return variant_file, fusion_file
 
@@ -352,15 +360,18 @@ def load_reference_variants(rs_path, reference_format="ctdna_csv", build=None):
 ###  Sample loaders     ###
 ###########################
 
-def load_sample_variants(variant_path):
+def load_sample_variants(variant_path, sample_id=None, pass_only=True):
 	"""
-	Load one *_variants.tsv file → dict {variant: SampleCall}, where variant is e.g. 'chr7:140753336A>T'.
-	The CDS change comes from the 'hgvs_c' column if the file has one.
+	Load one *_variants.tsv file (or annotated VCF, see load_vcf_variants) → dict {variant: SampleCall},
+	where variant is e.g. 'chr7:140753336A>T'. The CDS change comes from the 'hgvs_c' column if the file has one.
 	"""
 
 	if not os.path.exists(variant_path):
 		print(f"variant path does not exist  : {variant_path}")
 		return {}
+
+	if variant_path.endswith((".vcf", ".vcf.gz")):
+		return load_vcf_variants(variant_path, sample_id, pass_only)
 
 	try:
 		df = pd.read_csv(variant_path, sep="\t", dtype=str)
@@ -383,7 +394,108 @@ def load_sample_variants(variant_path):
 		except (ValueError, TypeError):
 			continue
 		cds = normalize_cds(r["hgvs_c"]) if has_cds else None
-		variants[variant] = SampleCall(chrom=variant.split(":")[0], pos=pos, vaf=vaf, cds=cds)
+		variants[variant] = SampleCall(chrom=variant.split(":")[0], pos=pos, vaf=vaf, cds=frozenset([cds]) if cds else frozenset())
+	return variants
+
+
+VCF_VAF_FIELDS = ("AF", "VF", "VAF")  # FORMAT fields tried in turn for the VAF, before falling back to AD
+
+
+def parse_vcf_annotation_header(line):
+	"""
+	From a '##INFO=<ID=CSQ,...Format: Allele|Consequence|...">' (VEP) or '##INFO=<ID=ANN,...>' (snpEff) header line,
+	return (info_id, index of the HGVS c. field), or None if the line is not one of those.
+	"""
+	match = re.match(r'^##INFO=<ID=(CSQ|ANN),.*Description="(.*)">\s*$', line)
+	if not match:
+		return None
+	info_id, description = match.groups()
+	fields_part = description.split("Format:")[-1] if "Format:" in description else description.split(":", 1)[-1]
+	fields = [f.strip().strip("'") for f in fields_part.split("|")]
+	for name in ("HGVSc", "HGVS.c"):
+		if name in fields:
+			return info_id, fields.index(name)
+	return None
+
+
+def vcf_vaf(format_values, alt_index):
+	"""VAF for the alt allele at alt_index from a {FORMAT key: value} dict, or None."""
+	for key in VCF_VAF_FIELDS:
+		values = format_values.get(key, "").split(",")
+		if alt_index < len(values):
+			try:
+				return float(values[alt_index])
+			except ValueError:
+				pass
+	try:
+		depths = [int(d) for d in format_values.get("AD", "").split(",")]
+		total = sum(depths)
+		return depths[alt_index + 1] / total if total else None
+	except (ValueError, IndexError):
+		return None
+
+
+def load_vcf_variants(vcf_path, sample_id=None, pass_only=True):
+	"""
+	Load an annotated VCF (.vcf or .vcf.gz) → dict {variant: SampleCall}.
+	- VAF comes from the FORMAT field AF, VF or VAF, or alt reads / total reads from AD
+	- CDS changes come from the HGVSc field of the VEP CSQ annotation (or HGVS.c of snpEff ANN), for every transcript
+	- If pass_only, records whose FILTER is not PASS or '.' are skipped
+	- The sample column whose name contains sample_id is used, otherwise the first sample column
+	"""
+	opener = gzip.open if vcf_path.endswith(".gz") else open
+	annotation = None
+	sample_col = 9
+	variants = {}
+	no_vaf = 0
+
+	with opener(vcf_path, "rt") as f:
+		for line in f:
+			if line.startswith("##"):
+				annotation = annotation or parse_vcf_annotation_header(line)
+				continue
+			if line.startswith("#"):
+				header = line.rstrip("\n").split("\t")
+				matching = [i for i, name in enumerate(header[9:], start=9) if sample_id and sample_id in name]
+				sample_col = matching[0] if matching else 9
+				continue
+
+			cols = line.rstrip("\n").split("\t")
+			if len(cols) <= sample_col:
+				continue
+			chrom, pos, _, ref, alts, _, filt, info, fmt = cols[:9]
+			if pass_only and filt not in ("PASS", "."):
+				continue
+
+			cds = set()
+			if annotation:
+				info_id, hgvsc_index = annotation
+				for item in info.split(";"):
+					if item.startswith(f"{info_id}="):
+						for entry in item[len(info_id) + 1:].split(","):
+							fields = entry.split("|")
+							if hgvsc_index < len(fields):
+								c = normalize_cds(fields[hgvsc_index])
+								if c:
+									cds.add(c)
+
+			format_values = dict(zip(fmt.split(":"), cols[sample_col].split(":")))
+			for alt_index, alt in enumerate(alts.split(",")):
+				if alt in ("*", "."):
+					continue
+				vaf = vcf_vaf(format_values, alt_index)
+				if vaf is None:
+					no_vaf += 1
+					continue
+				variant = normalize_variant(f"{chrom}:{pos}{ref}>{alt}")
+				variants[variant] = SampleCall(
+					chrom=variant.split(":")[0], pos=int(pos), vaf=np.round(vaf, 5), cds=frozenset(cds),
+				)
+
+	if annotation is None:
+		print(f"⚠️ Warning: no CSQ/ANN annotation with HGVSc in {vcf_path}, b38 TruQ variants can't be matched")
+	if no_vaf:
+		print(f"⚠️ Warning: {no_vaf} variants in {vcf_path} skipped, no VAF found in FORMAT fields {VCF_VAF_FIELDS} or AD")
 	return variants
 
 
@@ -448,7 +560,7 @@ def find_sample_call(variant, sample_variants):
 	if ref_cds:
 		candidates = [
 			(called, call) for called, call in sample_variants.items()
-			if call.chrom == ref_chrom and call.cds == ref_cds and abs(call.pos - ref_pos) <= CDS_MATCH_WINDOW
+			if call.chrom == ref_chrom and ref_cds in call.cds and abs(call.pos - ref_pos) <= CDS_MATCH_WINDOW
 		]
 	else:
 		candidates = [
@@ -658,7 +770,9 @@ def main():
 		rs_name = reference_for_sample(srow, references)
 
 		variant_path, fusion_path = build_file_path(assay_config, run_id, sample_id)
-		sample_variants = load_sample_variants(variant_path) if variant_path else {}
+		sample_variants = (
+			load_sample_variants(variant_path, sample_id, assay_config.get("vcf_pass_only", True)) if variant_path else {}
+		)
 		sample_fusions = load_fusion_names(fusion_path) if fusion_path else []
 
 		for result in compare_sample(references[rs_name], sample_variants, sample_fusions):

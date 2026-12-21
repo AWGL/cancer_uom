@@ -5,6 +5,7 @@ They use the real reference standard files and fake pipeline output in a tempora
 so they do not need access to the results directories on wren.
 """
 
+import gzip
 import os
 import sys
 import tempfile
@@ -88,7 +89,7 @@ def call(variant, vaf, cds=None):
 	"""Build a {variant: SampleCall} entry for tests."""
 	chrom, rest = variant.split(":")
 	pos = int("".join(ch for ch in rest if ch.isdigit()))
-	return {variant: uom.SampleCall(chrom=chrom, pos=pos, vaf=vaf, cds=cds)}
+	return {variant: uom.SampleCall(chrom=chrom, pos=pos, vaf=vaf, cds=frozenset([cds]) if cds else frozenset())}
 
 
 class TestVariantMatching(unittest.TestCase):
@@ -171,6 +172,59 @@ class TestBuildFilePath(unittest.TestCase):
 	def test_cutoff_is_configurable(self):
 		config = dict(self.config, newer_run_cutoff=2212)
 		self.assertEqual(uom.build_file_path(config, "230612_X", "S1")[0], "/new/230612_X/S1_variants.tsv")
+
+
+	def test_vcf_used_up_to_vcf_run_cutoff(self):
+		config = dict(self.config, vcf_run_cutoff=2605,
+			vcf_file_path="/vcf/{run_str}/{run_str}_{sample_id}_annot_gnomad_filt.vcf.gz")
+		self.assertEqual(uom.build_file_path(config, "260514_X", "S1")[0], "/vcf/260514_X/260514_X_S1_annot_gnomad_filt.vcf.gz")
+		self.assertEqual(uom.build_file_path(config, "260612_X", "S1")[0], "/new/260612_X/S1_variants.tsv")
+
+
+# A small VEP annotated VCF. Two samples, to check the right sample column is used
+VCF_TEXT = """##fileformat=VCFv4.2
+##INFO=<ID=CSQ,Number=.,Type=String,Description="Consequence annotations from Ensembl VEP. Format: Allele|Consequence|SYMBOL|Feature|HGVSc|HGVSp">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">
+##FORMAT=<ID=AF,Number=A,Type=Float,Description="Allele fractions">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNTC\tHD728-8
+chr7\t140753336\t.\tA\tT\t50\tPASS\tCSQ=T|missense_variant|BRAF|ENST00000646891.2|ENST00000646891.2:c.1799T>A|p.Val600Glu,T|missense_variant|BRAF|ENST00000496384.7|ENST00000496384.7:c.1919T>A|p.Val640Glu\tAD:AF\t100,0:0\t920,80:0.08
+chr12\t25245347\t.\tC\tT\t50\t.\tCSQ=T|missense_variant|KRAS|ENST00000311936.8|ENST00000311936.8:c.38G>A|p.Gly13Asp\tAD\t100,0\t750,250
+chr3\t179234297\t.\tA\tG\t50\tLowVF\tCSQ=G|missense_variant|PIK3CA|ENST00000263967.4|ENST00000263967.4:c.3140A>G|p.His1047Arg\tAD:AF\t100,0:0\t700,300:0.3
+"""
+
+
+class TestVcfLoader(unittest.TestCase):
+
+	def setUp(self):
+		self.tmp = tempfile.TemporaryDirectory()
+		self.path = os.path.join(self.tmp.name, "260514_RUN_HD728-8_annot_gnomad_filt.vcf.gz")
+		with gzip.open(self.path, "wt") as f:
+			f.write(VCF_TEXT)
+
+	def tearDown(self):
+		self.tmp.cleanup()
+
+	def test_reads_vaf_cds_and_skips_non_pass(self):
+		with mock.patch("builtins.print"):
+			variants = uom.load_sample_variants(self.path, "HD728-8")
+		self.assertEqual(set(variants), {"chr7:140753336A>T", "chr12:25245347C>T"})
+		braf = variants["chr7:140753336A>T"]
+		self.assertEqual(braf.vaf, 0.08)
+		self.assertEqual(braf.cds, frozenset({"c.1799T>A", "c.1919T>A"}))
+		# no AF field: VAF from AD
+		self.assertEqual(variants["chr12:25245347C>T"].vaf, 0.25)
+
+	def test_include_non_pass(self):
+		with mock.patch("builtins.print"):
+			variants = uom.load_sample_variants(self.path, "HD728-8", pass_only=False)
+		self.assertEqual(variants["chr3:179234297A>G"].vaf, 0.3)
+
+	def test_matches_b38_truq(self):
+		with mock.patch("builtins.print"):
+			variants = uom.load_sample_variants(self.path, "HD728-8")
+		ref = {"chr7:140753336 c.1799T>A": 0.077, "chr12:25245347 c.38G>A": 0.25, "chr3:179234297 c.3140A>G": 0.3}
+		out = {r["variant"]: r["variant_in_sample"] for r in uom.compare_sample(ref, variants, [])}
+		self.assertEqual(out, {"chr7:140753336 c.1799T>A": True, "chr12:25245347 c.38G>A": True, "chr3:179234297 c.3140A>G": False})
 
 
 class TestEndToEnd(unittest.TestCase):

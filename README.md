@@ -53,6 +53,15 @@ Uncertainty of measurement calculations for cancer NGS assays
    - The call that matched is shown in the `sample_variant` column. If several calls match, the highest VAF is used and a warning printed
    - The b37 files give position and base change (e.g. `7:140453136A>T`) and VAF as a fraction, so must match exactly
 
+### DNA runs up to May 2026 (run ids starting 2605 and below)
+   - Before June 2026 the DNA pipeline filtered out of panel variants from `*_variants.tsv`, so for these runs the annotated VCF is read instead:
+     `/Output/results/<run_id>/TSO500/DNA_Analysis/results/annotation/<run_id>_<sample_id>_annot_gnomad_filt.vcf.gz`
+     (`vcf_run_cutoff` and `vcf_file_path` in the config; the `newer_run_cutoff` rule for `*_variants.tsv` is unchanged)
+   - VAF is taken from the FORMAT field `AF`, `VF` or `VAF`, or calculated from `AD`. The c. change comes from the VEP `CSQ` `HGVSc`
+     field, for every annotated transcript
+   - Only records with FILTER `PASS` (or `.`) are used. Set `vcf_pass_only: false` in the config to include filtered records
+   - The sample column whose name contains the sample id is used, otherwise the first sample column
+
 ### Fusion matching
    - Fusion names are converted to one format before comparing: `CCDC6::RET` (reference) and `CCDC6-RET` (pipeline) both become `CCDC6--RET`
    - A reference fusion is detected when both partner genes match a called fusion, using whole gene names (e.g. `EML4--ALK` is not matched by `KIF5B--ALK`)

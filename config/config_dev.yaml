@@ -11,6 +11,7 @@ output_dir: ./output/{year}/{assay}/
 #   variant_file_path / fusion_file_path: leave out if the assay has no variants / fusions
 #   default_build:      genome build: substituted for {build} in reference_standards filenames (DNA), and picks the
 #                       breakpoint columns (RNA). --build overrides
+#   vcf_run_cutoff / vcf_file_path: runs whose YYMM is at or below the cutoff read vcf_file_path instead of variant_file_path
 #   newer_run_cutoff:   runs whose first 4 digits (YYMM) are greater than this use newer_run_database_dir,
 #                       otherwise archive_run_database_dir. Defaults to 2404
 assays:
@@ -37,6 +38,11 @@ assays:
       HD730: TruQ1_RS_HD730_{build}.txt
     reference_samples: dna.csv
     variant_file_path: "{base_dir}/{sample_id}_variants.tsv"
+    # Runs up to and including vcf_run_cutoff (YYMM) had out of panel variants filtered out of *_variants.tsv,
+    # so the annotated VCF is read instead. vcf_pass_only: only use records with FILTER PASS (or '.')
+    vcf_run_cutoff: 2605
+    vcf_file_path: "/Output/results/{run_str}/TSO500/DNA_Analysis/results/annotation/{run_str}_{sample_id}_annot_gnomad_filt.vcf.gz"
+    vcf_pass_only: true
     # wren results directory paths
     newer_run_cutoff: 2404
     newer_run_database_dir: /data/output/results/{run_str}/tso500_dna/post_processing/database
