@@ -113,11 +113,17 @@ def normalize_variant(variant_str):
 
 
 def normalize_cds(cds_str):
-	"""'NM_004333.6:c.1799T>A' or ' c.1799T>A ' -> 'c.1799T>A'. Returns None if empty."""
+	"""
+	'NM_004333.6:c.1799T>A' or ' c.1799T>A ' -> 'c.1799T>A'. Returns None if empty or 'NA'.
+	Sequence after del / dup is removed, as VEP versions differ: 'c.1961delA' -> 'c.1961del',
+	'c.2313_2324dupGCATACGTGATG' -> 'c.2313_2324dup'. delins keeps its inserted sequence.
+	"""
 	if pd.isna(cds_str):
 		return None
 	cds_str = str(cds_str).strip().split(":")[-1].strip()
-	return cds_str or None
+	if not cds_str or cds_str.upper() == "NA":
+		return None
+	return re.sub(r"(del|dup)[ACGTN]+$", r"\1", cds_str)
 
 
 def normalize_fusion_name(name):
@@ -202,12 +208,16 @@ def load_ctdna_reference(rs_path, build=None):
 	"""
 	Load a SeraSeq-style CSV (e.g. rs_ctDNA.csv) with 'VCF_description' and 'AF%' columns.
 	AF% is a percentage and is converted to a fraction. Returns {variant: ref_vaf}.
+	If there is a 'Nucleotide Change' column, variants that have one are keyed by position and c. change
+	(e.g. 'chr7:140453136 c.1799T>A') and matched to the sample's hgvs_c near that position, like TruQ b38.
+	Rows without one (fusions, 'NA') are keyed by the VCF description as before.
 	"""
 	df = pd.read_csv(rs_path)
 	df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
 
 	vcf_col = next((c for c in df.columns if "vcf" in c and "desc" in c), None)
-	af_col = next((c for c in df.columns if "af" in c), None)
+	cds_col = next((c for c in df.columns if "nucleotide" in c or "cds" in c), None)
+	af_col = next((c for c in df.columns if c.startswith("af")), None)
 
 	if vcf_col is None:
 		raise ValueError(f"Couldn't find 'VCF_description'-like column in {rs_path}")
@@ -221,6 +231,11 @@ def load_ctdna_reference(rs_path, build=None):
 			vaf = np.round(float(row[af_col]) / 100, 5) if af_col else None
 		except (ValueError, TypeError):
 			vaf = None
+		cds = normalize_cds(row[cds_col]) if cds_col else None
+		if variant and cds and "--" not in variant:
+			location = re.match(r"^(chr[^:]+:\d+)", variant)
+			if location:
+				variant = f"{location.group(1)} {cds}"
 		if variant:
 			ref_dict[variant] = None if vaf is None or np.isnan(vaf) else vaf
 	return ref_dict
@@ -725,7 +740,8 @@ def main():
 		description=
 		"Compare reference variants with sample variants.\n\n"
 		"Reference standard formats (set per assay with 'reference_format' in the config):\n"
-		"- ctdna_csv:   CSV with columns 'AF%' and 'VCF_description' - see reference_standards/rs_ctDNA.csv\n"
+		"- ctdna_csv:   CSV with columns 'AF%', 'VCF_description' and optionally 'Nucleotide Change' - see reference_standards/rs_ctDNA.csv\n"
+		"               (with a c. change: matched to the sample's hgvs_c near the position; otherwise exact position and base change)\n"
 		"- truq:        Horizon TruQ tab separated file - see reference_standards/TruQ1_RS_HD728_b38.txt\n"
 		"               (b38: CDS mutation matched to the sample's hgvs_c near the position; b37: exact position and base change)\n"
 		"- rna_fusions: tab separated, fusion name in first column - see reference_standards/RS_rna.txt\n"

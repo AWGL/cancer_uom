@@ -39,7 +39,7 @@ Uncertainty of measurement calculations for cancer NGS assays
 ### Per assay setup
    | Assay | Reference standard | Format (`reference_format`) | Pipeline files compared |
    |-------|--------------------|-----------------------------|-------------------------|
-   | ctdna | `rs_ctDNA.csv` (SeraSeq) | `ctdna_csv` - AF% is a percentage | `_variants.tsv` and `_fusion_check.csv` |
+   | ctdna | `rs_ctDNA.csv` (SeraSeq) | `ctdna_csv` - AF% is a percentage, matched on c. change | `_variants.tsv` and `_fusion_check.csv` |
    | dna   | `TruQ1_RS_HD728_b38.txt`, `TruQ1_RS_HD730_b38.txt` (b37 versions kept) | `truq` - layout detected from the file | `_variants.tsv` only |
    | rna   | `RS_rna.txt` (SeraSeq RNA) | `rna_fusions` - no VAF, sensitivity only, GRCh37 breakpoints by default | `_fusion_check.csv` only |
 
@@ -85,19 +85,26 @@ Uncertainty of measurement calculations for cancer NGS assays
 
 ### Sera seq ctDNA control variant list
    - See reference table here https://www.seracare.com/globalassets/seracare-resources/tpr-0710-0672-seraseq-ctdna-complete-rm-af0.5-10690580.pdf
-   - In practise, the ERBB2 variant 17:37880986A>ACGTGATGGCCTC is called as 17:37880981A>AGCATACGTGATG. The ctDNA reference standard has been changed to reflect this.
+   - `Nucleotide Change` is taken from the SeraSeq table. Variants are matched on this c. change against the sample's `hgvs_c`, on the
+     same chromosome and within 20 bp of the `VCF_description` position, as for DNA b38. Fusions (`NA`) are matched as before
+   - Sequence after `del` / `dup` is ignored when comparing c. changes, so `c.1961delA` matches `c.1961del`
+   - In practise, the ERBB2 variant 17:37880986A>ACGTGATGGCCTC is called as 17:37880981A>AGCATACGTGATG. The `VCF_description` was changed
+     to reflect this; with c. matching (`c.2313_2324dup`) either position now matches
+   - Dec 2026: the `VCF_description` of EGFR L858R / T790M and KRAS G12D / G12C were swapped and have been corrected
+     (T790M c.2369C>T is 7:55249071C>T, L858R c.2573T>G is 7:55259515T>G, G12D c.35G>A is 12:25398284C>T, G12C c.34G>T is 12:25398285C>A)
    - BRCA1 chr17:41245586CT>C is sometimes called as a variant, sometimes filtered out as noise as it falls in a 'noisy' region. Scientists perform a manual check for this in any panels with BRCA1. So that may be artificially inflating the 'False' count - consider reporting without this variant.
 
-### Find which samples correspond to which reference standard in shire 
-   HD728, HD730 or RNA
 
 ### Filepaths
    - By default, filepaths for the reference standards, reference samples and output are set in config_wren.yaml
    - These can be overriden using the relevant optional argument (see help)
    
-### Reference standard (RS) and uncertainty of measurement sample run files are not in the same build 
-   - As of Dec 2022, RS files are in build 38 and the uncertainty of measurement sample files are in build 37. tso500_automation_reference_controls file has the conversion.
-   - The base changes recorded may differ between the reference standard and the sample run files. E.g. position_del in RS may be position_basechanges in sample.
+### Genome builds
+   - ctDNA: the reference standard and pipeline output are both GRCh37
+   - DNA: pipeline output is GRCh38 and the `_b38` TruQ files are used by default. Use `--build b37` to check old GRCh37 samples against the `_b37` files
+   - RNA: pipeline fusion breakpoints are GRCh37, so the GRCh37 breakpoint columns of `RS_rna.txt` are used by default
+   - ctDNA and b38 DNA variants are matched on the c. change, so they are not affected by how the base change is written. b37 DNA variants
+     must match position and base change exactly - if a known variant is consistently missed, check how the pipeline writes it
   
 ### Troubleshooting missing paths
    - Check the information in the reference samples file is correct.

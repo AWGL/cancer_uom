@@ -62,9 +62,38 @@ class TestReferenceLoaders(unittest.TestCase):
 
 	def test_ctdna_reference(self):
 		ref = uom.load_reference_variants("reference_standards/rs_ctDNA.csv", "ctdna_csv")
-		self.assertEqual(ref["chr14:105246551C>T"], 0.0049)
-		self.assertIsNone(ref["chr17:41245586CT>C"])
+		self.assertEqual(len(ref), 22)
+		self.assertEqual(ref["chr14:105246551 c.49G>A"], 0.0049)
+		self.assertIsNone(ref["chr17:41245586 c.1961del"])
+		self.assertIn("chr17:37880981 c.2313_2324dup", ref)
+		# fusions have no c. change and keep their name
 		self.assertIn("GOPC;ROS1--CD74", ref)
+		# corrected positions: T790M and L858R, G12D and G12C were swapped
+		self.assertIn("chr7:55249071 c.2369C>T", ref)
+		self.assertIn("chr7:55259515 c.2573T>G", ref)
+		self.assertIn("chr12:25398284 c.35G>A", ref)
+		self.assertIn("chr12:25398285 c.34G>T", ref)
+
+	def test_ctdna_reference_without_cds_column(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			path = os.path.join(tmp, "rs.csv")
+			with open(path, "w") as f:
+				f.write("Gene_ID, AF%, VCF_description\nAKT1, 0.49, 14:105246551C>T\n")
+			with mock.patch("builtins.print"):
+				ref = uom.load_reference_variants(path, "ctdna_csv")
+		self.assertEqual(ref, {"chr14:105246551C>T": 0.0049})
+
+	def test_ctdna_matches_on_cds(self):
+		ref = uom.load_reference_variants("reference_standards/rs_ctDNA.csv", "ctdna_csv")
+		sample = {
+			# ERBB2 called 5 bp from the COSMIC position, with the duplicated sequence written out
+			**call("chr17:37880986A>AGCATACGTGATG", 0.004, "c.2313_2324dupGCATACGTGATG"),
+			**call("chr7:55249071C>T", 0.005, "c.2369C>T"),
+		}
+		out = {r["variant"]: r for r in uom.compare_sample(ref, sample, [])}
+		self.assertTrue(out["chr17:37880981 c.2313_2324dup"]["variant_in_sample"])
+		self.assertAlmostEqual(out["chr7:55249071 c.2369C>T"]["difference"], -0.0001)
+		self.assertEqual(sum(r["variant_in_sample"] for r in out.values()), 2)
 
 	def test_truq_b37_reference(self):
 		ref = uom.load_reference_variants("reference_standards/TruQ1_RS_HD728_b37.txt", "truq")
@@ -83,13 +112,20 @@ class TestReferenceLoaders(unittest.TestCase):
 		self.assertEqual(uom.normalize_cds("NM_006015.6:c.1015del"), "c.1015del")
 		self.assertEqual(uom.normalize_cds(" c.1799T>A "), "c.1799T>A")
 		self.assertIsNone(uom.normalize_cds(float("nan")))
+		self.assertIsNone(uom.normalize_cds(" NA "))
+
+	def test_normalize_cds_drops_del_dup_sequence(self):
+		self.assertEqual(uom.normalize_cds("c.1961delA"), "c.1961del")
+		self.assertEqual(uom.normalize_cds("c.2313_2324dupGCATACGTGATG"), "c.2313_2324dup")
+		self.assertEqual(uom.normalize_cds("c.1798_1799delinsAA"), "c.1798_1799delinsAA")
+		self.assertEqual(uom.normalize_cds("c.3204_3205insA"), "c.3204_3205insA")
 
 
 def call(variant, vaf, cds=None):
 	"""Build a {variant: SampleCall} entry for tests."""
 	chrom, rest = variant.split(":")
 	pos = int("".join(ch for ch in rest if ch.isdigit()))
-	return {variant: uom.SampleCall(chrom=chrom, pos=pos, vaf=vaf, cds=frozenset([cds]) if cds else frozenset())}
+	return {variant: uom.SampleCall(chrom=chrom, pos=pos, vaf=vaf, cds=frozenset([uom.normalize_cds(cds)]) if cds else frozenset())}
 
 
 class TestVariantMatching(unittest.TestCase):
