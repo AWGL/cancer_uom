@@ -27,11 +27,13 @@ Uncertainty of measurement calculations for cancer NGS assays
    ```
    Where assay is one of ctdna, dna, rna
 
-   Optional arguments: `--config` (default `config/config_wren.yaml`), `--samples` (samples CSV instead of the one in the config)
-   and `--out` (output directory instead of the one in the config).
+   Optional arguments: `--config` (default `config/config_wren.yaml`), `--samples` (samples CSV instead of the one in the config),
+   `--out` (output directory instead of the one in the config) and `--year` (year used in the output directory and filename,
+   default the current year - e.g. `--year 2026` when running the 2026 UoM in January 2027).
 
 ### Output
-   The full results table is written to `output/<year>/<assay>/<year>_<assay>_uom_results.csv`. VAF difference stats and
+   The full results table is written to `output/<year>/<assay>/<year>_<assay>_uom_results_<YYYYMMDD_HHMMSS>.csv`, with the date and
+   time of the run, so repeat runs don't overwrite earlier results. VAF difference stats and
    sensitivity (with Clopper-Pearson exact 95% CI, overall and per reference standard) are printed to the terminal.
 
    | Column | Meaning |

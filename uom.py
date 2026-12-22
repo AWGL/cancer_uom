@@ -14,6 +14,7 @@ import csv
 import gzip
 import os
 import re
+from datetime import datetime
 from typing import NamedTuple, Optional
 
 import pandas as pd
@@ -428,7 +429,7 @@ def find_sample_call(reference, calls):
 	]
 	if len(matches) > 1:
 		print(f"⚠️ Warning: {len(matches)} calls match {reference.label} ({', '.join(c.name for c in matches)}), using the highest VAF")
-	returnd/resu max(matches, key=lambda c: c.vaf, default=None)
+	return max(matches, key=lambda c: c.vaf, default=None)
 
 
 def fusion_matches(reference, fusion):
@@ -584,6 +585,9 @@ def main():
 	parser.add_argument("--config", default="config/config_wren.yaml", help="YAML config file")
 	parser.add_argument("--samples", help="Samples CSV, instead of the assay's reference_samples in the config")
 	parser.add_argument("--out", help="Output directory, instead of output_dir in the config")
+	parser.add_argument("--year", type=int, default=datetime.now().year,
+		help="Year for the output directory and filename (default: the current year),\n"
+		"e.g. --year 2026 when running the 2026 UoM in January 2027")
 	args = parser.parse_args()
 
 	require_file(args.config, "Config file")
@@ -616,10 +620,10 @@ def main():
 				"reference_standard": rs_name, **result,
 			})
 
-	year = pd.Timestamp.now().year
-	out_dir = args.out or config["output_dir"].format(year=year, assay=args.assay)
+	out_dir = args.out or config["output_dir"].format(year=args.year, assay=args.assay)
 	os.makedirs(out_dir, exist_ok=True)
-	out_path = os.path.join(out_dir, f"{year}_{args.assay}_uom_results.csv")
+	timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+	out_path = os.path.join(out_dir, f"{args.year}_{args.assay}_uom_results_{timestamp}.csv")
 	out_df = pd.DataFrame(results)
 	out_df.to_csv(out_path, index=False)
 	print(f"✅ Wrote {len(out_df)} rows to {out_path}\n")

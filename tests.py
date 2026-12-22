@@ -7,9 +7,11 @@ so they do not need access to the results directories on wren.
 
 import gzip
 import os
+import shutil
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from unittest import mock
 
 import pandas as pd
@@ -333,22 +335,24 @@ class TestEndToEnd(unittest.TestCase):
 			f.write(text)
 		return path
 
-	def run_main(self, assay, assay_config):
+	def run_main(self, assay, assay_config, extra_args=()):
 		config = {
 			"reference_dir": os.path.join(self.repo, "reference_standards"),
 			"samples_dir": self.dir,
-			"output_dir": os.path.join(self.dir, "out"),
+			"output_dir": os.path.join(self.dir, "out", "{year}", "{assay}"),
 			"assays": {assay: dict(assay_config,
 				newer_run_cutoff=2404,
 				newer_run_database_dir=os.path.join(self.dir, "results", "{run_str}"),
 				archive_run_database_dir="unused")},
 		}
 		config_path = self.write("config.yaml", yaml.safe_dump(config))
-		with mock.patch.object(sys, "argv", ["uom.py", assay, "--config", config_path]), mock.patch("builtins.print"):
+		with mock.patch.object(sys, "argv", ["uom.py", assay, "--config", config_path, *extra_args]), \
+			mock.patch("builtins.print"):
 			uom.main()
-		out = os.path.join(self.dir, "out")
-		self.assertEqual(os.listdir(out), [f"{pd.Timestamp.now().year}_{assay}_uom_results.csv"])
-		return pd.read_csv(os.path.join(out, os.listdir(out)[0]))
+		self.out_files = [os.path.relpath(os.path.join(root, f), self.dir)
+			for root, _, files in os.walk(os.path.join(self.dir, "out")) for f in files]
+		self.assertEqual(len(self.out_files), 1)
+		return pd.read_csv(os.path.join(self.dir, self.out_files[0]))
 
 	DNA_CONFIG = {
 		"reference_format": "truq",
@@ -387,6 +391,17 @@ class TestEndToEnd(unittest.TestCase):
 		self.assertEqual(braf.sample_hgvs_c, "NM_004333.6:c.1799T>A")
 		self.assertAlmostEqual(braf.difference, 0.003)
 		self.assertEqual(out.variant_in_sample.sum(), 1)
+
+	def test_output_filename_has_year_and_timestamp(self):
+		self.write("dna.csv", "sample_id,reference_standard,worksheet,run_id\nS1,HD728,WS1,250101_RUN\n")
+		self.write("results/250101_RUN/S1_variants.tsv", self.VARIANTS_HEADER)
+		self.run_main("dna", self.DNA_CONFIG)
+		year = datetime.now().year
+		self.assertRegex(self.out_files[0], rf"^out/{year}/dna/{year}_dna_uom_results_\d{{8}}_\d{{6}}\.csv$")
+
+		shutil.rmtree(os.path.join(self.dir, "out"))
+		self.run_main("dna", self.DNA_CONFIG, ["--year", "2025"])
+		self.assertRegex(self.out_files[0], r"^out/2025/dna/2025_dna_uom_results_\d{8}_\d{6}\.csv$")
 
 	def test_dna_unknown_reference_standard_raises(self):
 		self.write("dna.csv", "sample_id,reference_standard,worksheet,run_id\nS1,HD999,WS1,250101_RUN\n")
