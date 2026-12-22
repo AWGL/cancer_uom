@@ -27,6 +27,20 @@ Uncertainty of measurement calculations for cancer NGS assays
    (for DNA and RNA the build is included, e.g. `2026_dna_b38_uom_results.csv`). VAF difference
    stats and sensitivity (with Clopper-Pearson exact 95% CI, overall and per reference standard) are printed to the terminal.
 
+   Results table columns:
+   | Column | Meaning |
+   |--------|---------|
+   | `gene` | gene from the reference standard (for RNA, the fusion name as written in `RS_rna.txt`) |
+   | `variant` | reference variant: position and c. change, position and base change, or fusion with breakpoints |
+   | `sample_variant` | the call that matched, as written by the pipeline (genomic, forward strand) |
+   | `sample_hgvs_c` | the pipeline's `hgvs_c` for that call, with transcript. For a VCF, the transcript(s) with the reference c. change |
+   | `reference_vaf` / `sample_vaf` | expected and observed VAF as fractions |
+   | `difference` / `percent_difference` | sample minus reference VAF, and as a percentage of the reference VAF |
+   | `variant_in_sample` | True if detected |
+
+   The c. change is on the gene's own strand, so for reverse strand genes (e.g. ALK, AKT1, KRAS, NRAS, BRAF, BRCA1) the bases are the
+   complement of the genomic base change in `sample_variant` (e.g. ALK `c.3522C>A` is `chr2:29443695G>T`).
+
 ### Instructions for yearly update
    Run the following for instructions
    ```

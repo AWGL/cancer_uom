@@ -63,8 +63,8 @@ class TestReferenceLoaders(unittest.TestCase):
 	def test_ctdna_reference(self):
 		ref = uom.load_reference_variants("reference_standards/rs_ctDNA.csv", "ctdna_csv")
 		self.assertEqual(len(ref), 22)
-		self.assertEqual(ref["chr14:105246551 c.49G>A"], 0.0049)
-		self.assertIsNone(ref["chr17:41245586 c.1961del"])
+		self.assertEqual(ref["chr14:105246551 c.49G>A"], uom.ReferenceVariant(vaf=0.0049, gene="AKT1"))
+		self.assertIsNone(ref["chr17:41245586 c.1961del"].vaf)
 		self.assertIn("chr17:37880981 c.2313_2324dup", ref)
 		# fusions have no c. change and keep their name
 		self.assertIn("GOPC;ROS1--CD74", ref)
@@ -81,7 +81,7 @@ class TestReferenceLoaders(unittest.TestCase):
 				f.write("Gene_ID, AF%, VCF_description\nAKT1, 0.49, 14:105246551C>T\n")
 			with mock.patch("builtins.print"):
 				ref = uom.load_reference_variants(path, "ctdna_csv")
-		self.assertEqual(ref, {"chr14:105246551C>T": 0.0049})
+		self.assertEqual(ref, {"chr14:105246551C>T": uom.ReferenceVariant(vaf=0.0049, gene="AKT1")})
 
 	def test_ctdna_matches_on_cds(self):
 		ref = uom.load_reference_variants("reference_standards/rs_ctDNA.csv", "ctdna_csv")
@@ -92,21 +92,24 @@ class TestReferenceLoaders(unittest.TestCase):
 		}
 		out = {r["variant"]: r for r in uom.compare_sample(ref, sample, [])}
 		self.assertTrue(out["chr17:37880981 c.2313_2324dup"]["variant_in_sample"])
+		self.assertEqual(out["chr17:37880981 c.2313_2324dup"]["gene"], "ERBB2")
+		self.assertEqual(out["chr17:37880981 c.2313_2324dup"]["sample_hgvs_c"], "c.2313_2324dupGCATACGTGATG")
+		self.assertIsNone(out["chr17:41245586 c.1961del"]["sample_hgvs_c"])
 		self.assertAlmostEqual(out["chr7:55249071 c.2369C>T"]["difference"], -0.0001)
 		self.assertEqual(sum(r["variant_in_sample"] for r in out.values()), 2)
 
 	def test_truq_b37_reference(self):
 		ref = uom.load_reference_variants("reference_standards/TruQ1_RS_HD728_b37.txt", "truq")
 		self.assertEqual(len(ref), 14)
-		self.assertEqual(ref["chr7:140453136A>T"], 0.077)
-		self.assertEqual(ref["chr13:28592634CATG>C"], 0.05)
+		self.assertEqual(ref["chr7:140453136A>T"], uom.ReferenceVariant(vaf=0.077, gene="BRAF"))
+		self.assertEqual(ref["chr13:28592634CATG>C"].vaf, 0.05)
 
 	def test_truq_b38_reference(self):
 		for name in ("HD728", "HD730"):
 			ref = uom.load_reference_variants(f"reference_standards/TruQ1_RS_{name}_b38.txt", "truq")
 			self.assertEqual(len(ref), 14, name)
-			self.assertEqual(ref["chr7:140753336 c.1799T>A"], 0.077, name)
-			self.assertEqual(ref["chr3:179234297 c.3140A>G"], 0.3, name)
+			self.assertEqual(ref["chr7:140753336 c.1799T>A"], uom.ReferenceVariant(vaf=0.077, gene="BRAF"), name)
+			self.assertEqual(ref["chr3:179234297 c.3140A>G"].vaf, 0.3, name)
 
 	def test_normalize_cds(self):
 		self.assertEqual(uom.normalize_cds("NM_006015.6:c.1015del"), "c.1015del")
@@ -122,10 +125,19 @@ class TestReferenceLoaders(unittest.TestCase):
 
 
 def call(variant, vaf, cds=None):
-	"""Build a {variant: SampleCall} entry for tests."""
+	"""Build a {variant: SampleCall} entry for tests. cds is the hgvs_c as the pipeline writes it."""
 	chrom, rest = variant.split(":")
-	pos = int("".join(ch for ch in rest if ch.isdigit()))
-	return {variant: uom.SampleCall(chrom=chrom, pos=pos, vaf=vaf, cds=frozenset([uom.normalize_cds(cds)]) if cds else frozenset())}
+	pos = int("".join(ch for ch in rest.split(" ")[0] if ch.isdigit()))
+	return {variant: uom.SampleCall(
+		chrom=chrom, pos=pos, vaf=vaf,
+		cds=frozenset([uom.normalize_cds(cds)]) if cds else frozenset(),
+		hgvs_c=(cds,) if cds else (),
+	)}
+
+
+def refs(vafs):
+	"""{variant: vaf} -> {variant: ReferenceVariant} for tests."""
+	return {variant: uom.ReferenceVariant(vaf=vaf) for variant, vaf in vafs.items()}
 
 
 class TestVariantMatching(unittest.TestCase):
@@ -136,7 +148,7 @@ class TestVariantMatching(unittest.TestCase):
 			**call("chr7:140753336A>T", 0.08, "c.1799T>A"),
 			**call("chr7:140753336AC>TT", 0.04, "c.1798_1799delinsAA"),
 		}
-		out = {r["variant"]: r for r in uom.compare_sample(ref, sample, [])}
+		out = {r["variant"]: r for r in uom.compare_sample(refs(ref), sample, [])}
 		self.assertEqual(out["chr7:140753336 c.1799T>A"]["sample_variant"], "chr7:140753336A>T")
 		self.assertAlmostEqual(out["chr7:140753336 c.1799T>A"]["difference"], 0.003)
 		# delins reported one base away from the reference co-ordinate still matches on CDS change
@@ -144,30 +156,30 @@ class TestVariantMatching(unittest.TestCase):
 
 	def test_cds_reference_needs_same_base_change(self):
 		sample = call("chr7:140753336A>C", 0.08, "c.1799T>G")
-		out = list(uom.compare_sample({"chr7:140753336 c.1799T>A": 0.077}, sample, []))
+		out = list(uom.compare_sample(refs({"chr7:140753336 c.1799T>A": 0.077}), sample, []))
 		self.assertFalse(out[0]["variant_in_sample"])
 
 	def test_cds_reference_needs_nearby_position_and_same_chromosome(self):
 		# same c. change in a different gene
 		sample = {**call("chr7:55174014G>A", 0.1, "c.1799T>A"), **call("chr12:140753336A>T", 0.1, "c.1799T>A")}
-		out = list(uom.compare_sample({"chr7:140753336 c.1799T>A": 0.077}, sample, []))
+		out = list(uom.compare_sample(refs({"chr7:140753336 c.1799T>A": 0.077}), sample, []))
 		self.assertFalse(out[0]["variant_in_sample"])
 
 	def test_position_only_reference_matches_any_call_at_that_position(self):
 		ref = {"chr7:140753336": 0.077, "chr12:25245347": 0.25}
 		sample = {**call("chr7:140753336A>T", 0.08), **call("chr7:140753337C>T", 0.04)}
-		out = {r["variant"]: r for r in uom.compare_sample(ref, sample, [])}
+		out = {r["variant"]: r for r in uom.compare_sample(refs(ref), sample, [])}
 		self.assertEqual(out["chr7:140753336"]["sample_variant"], "chr7:140753336A>T")
 		self.assertFalse(out["chr12:25245347"]["variant_in_sample"])
 
 	def test_full_variant_needs_exact_match(self):
-		out = list(uom.compare_sample({"chr7:140453136A>T": 0.077}, call("chr7:140453136A>G", 0.08), []))
+		out = list(uom.compare_sample(refs({"chr7:140453136A>T": 0.077}), call("chr7:140453136A>G", 0.08), []))
 		self.assertFalse(out[0]["variant_in_sample"])
 
 	def test_several_matching_calls_uses_highest_vaf(self):
 		sample = {**call("chr7:140753336A>T", 0.02, "c.1799T>A"), **call("chr7:140753340A>T", 0.07, "c.1799T>A")}
 		with mock.patch("builtins.print"):
-			out = list(uom.compare_sample({"chr7:140753336 c.1799T>A": 0.077}, sample, []))
+			out = list(uom.compare_sample(refs({"chr7:140753336 c.1799T>A": 0.077}), sample, []))
 		self.assertEqual(out[0]["sample_variant"], "chr7:140753340A>T")
 
 
@@ -181,7 +193,8 @@ class TestMoreReferenceLoaders(unittest.TestCase):
 		# names without a gene pair take their genes from the partner exon columns
 		self.assertIn("EGFR--EGFR chr7:55087058 chr7:55223523", ref)
 		self.assertIn("MET--MET chr7:116411708 chr7:116414935", ref)
-		self.assertTrue(all(v is None for v in ref.values()))
+		self.assertTrue(all(v.vaf is None for v in ref.values()))
+		self.assertEqual(ref["MET--MET chr7:116411708 chr7:116414935"].gene, "MET ex 14 Skipping")
 
 	def test_rna_reference_b38(self):
 		ref = uom.load_reference_variants("reference_standards/RS_rna.txt", "rna_fusions", "b38")
@@ -271,12 +284,16 @@ class TestVcfLoader(unittest.TestCase):
 	def test_cds_from_all_transcripts(self):
 		self.assertEqual(self.load()["chr7:140753336A>T"].cds, frozenset({"c.1799T>A", "c.1919T>A"}))
 
+	def test_sample_hgvs_c_shows_matching_transcript(self):
+		out = list(uom.compare_sample(refs({"chr7:140753336 c.1799T>A": 0.077}), self.load(), []))
+		self.assertEqual(out[0]["sample_hgvs_c"], "ENST00000646891.2:c.1799T>A")
+
 	def test_matches_b38_truq(self):
 		ref = {
 			"chr7:140753336 c.1799T>A": 0.077, "chr7:140753335 c.1798_1799delinsAA": 0.038,
 			"chr12:25245347 c.38G>A": 0.25, "chr12:25245350 c.35G>C": 0.05, "chr3:179234297 c.3140A>G": 0.3,
 		}
-		out = {r["variant"]: r["variant_in_sample"] for r in uom.compare_sample(ref, self.load(), [])}
+		out = {r["variant"]: r["variant_in_sample"] for r in uom.compare_sample(refs(ref), self.load(), [])}
 		self.assertEqual(out, {
 			"chr7:140753336 c.1799T>A": True, "chr7:140753335 c.1798_1799delinsAA": True,
 			"chr12:25245347 c.38G>A": True, "chr12:25245350 c.35G>C": False, "chr3:179234297 c.3140A>G": False,
@@ -347,6 +364,11 @@ class TestEndToEnd(unittest.TestCase):
 		braf = out[(out.sample_id == "S1") & (out.variant == "chr7:140753336 c.1799T>A")].iloc[0]
 		self.assertTrue(braf.variant_in_sample)
 		self.assertEqual(braf.sample_variant, "chr7:140753336A>T")
+		self.assertEqual(braf.gene, "BRAF")
+		self.assertEqual(braf.sample_hgvs_c, "NM_004333.6:c.1799T>A")
+		self.assertEqual(list(out.columns[:8]), [
+			"run_id", "worksheet", "sample_id", "reference_standard", "gene", "variant", "sample_variant", "sample_hgvs_c",
+		])
 		self.assertAlmostEqual(braf.difference, 0.003)
 		self.assertEqual(out.variant_in_sample.sum(), 1)
 

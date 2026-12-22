@@ -48,6 +48,21 @@ class SampleCall(NamedTuple):
 	# c. changes without the transcript, e.g. {'c.1799T>A'}. Empty if the file has no HGVS c. annotation.
 	# A VCF can have several (one per transcript annotated by VEP)
 	cds: frozenset = frozenset()
+	# hgvs_c as written in the file, with transcript, e.g. ('NM_004333.6:c.1799T>A',), for the output
+	hgvs_c: tuple = ()
+
+
+class ReferenceVariant(NamedTuple):
+	"""Expected VAF (fraction, or None) and gene of one reference standard variant."""
+	vaf: Optional[float]
+	gene: Optional[str] = None
+
+
+def clean_text(value):
+	"""Strip a text value from a reference file. Returns None if empty or NaN."""
+	if pd.isna(value):
+		return None
+	return str(value).strip() or None
 
 
 ###########################
@@ -207,7 +222,7 @@ def fusion_matches(reference_fusion, called_fusion):
 def load_ctdna_reference(rs_path, build=None):
 	"""
 	Load a SeraSeq-style CSV (e.g. rs_ctDNA.csv) with 'VCF_description' and 'AF%' columns.
-	AF% is a percentage and is converted to a fraction. Returns {variant: ref_vaf}.
+	AF% is a percentage and is converted to a fraction. Returns {variant: ReferenceVariant}, gene from 'Gene_ID'.
 	If there is a 'Nucleotide Change' column, variants that have one are keyed by position and c. change
 	(e.g. 'chr7:140453136 c.1799T>A') and matched to the sample's hgvs_c near that position, like TruQ b38.
 	Rows without one (fusions, 'NA') are keyed by the VCF description as before.
@@ -218,6 +233,7 @@ def load_ctdna_reference(rs_path, build=None):
 	vcf_col = next((c for c in df.columns if "vcf" in c and "desc" in c), None)
 	cds_col = next((c for c in df.columns if "nucleotide" in c or "cds" in c), None)
 	af_col = next((c for c in df.columns if c.startswith("af")), None)
+	gene_col = next((c for c in df.columns if "gene" in c), None)
 
 	if vcf_col is None:
 		raise ValueError(f"Couldn't find 'VCF_description'-like column in {rs_path}")
@@ -237,7 +253,10 @@ def load_ctdna_reference(rs_path, build=None):
 			if location:
 				variant = f"{location.group(1)} {cds}"
 		if variant:
-			ref_dict[variant] = None if vaf is None or np.isnan(vaf) else vaf
+			ref_dict[variant] = ReferenceVariant(
+				vaf=None if vaf is None or np.isnan(vaf) else vaf,
+				gene=clean_text(row[gene_col]) if gene_col else None,
+			)
 	return ref_dict
 
 
@@ -256,7 +275,7 @@ def load_truq_reference(rs_path, build=None):
 	  and 'Expected allelic frequency (%)' as a percentage
 	- no header (e.g. TruQ1_RS_HD728_b37.txt): column 4 = chromosome, 5 = position and base change,
 	  8 = expected VAF as a fraction
-	Returns {variant: ref_vaf}. Variants without a base change are matched to samples on position only.
+	Returns {variant: ReferenceVariant}. Variants without a base change are matched to samples on position only.
 	"""
 	with open(rs_path, encoding="utf-8", errors="replace") as f:
 		first_line = f.readline()
@@ -274,7 +293,7 @@ def load_truq_reference(rs_path, build=None):
 		except (ValueError, TypeError):
 			vaf = None
 		if variant:
-			ref_dict[variant] = vaf
+			ref_dict[variant] = ReferenceVariant(vaf=vaf, gene=clean_text(row[0]))
 	return ref_dict
 
 
@@ -286,6 +305,7 @@ def load_truq_reference_with_header(rs_path):
 	coord_col = next((c for c in df.columns if "co-ordinate" in c or "coordinate" in c), None)
 	cds_col = next((c for c in df.columns if "cds" in c), None)
 	af_col = next((c for c in df.columns if "expected" in c), None)
+	gene_col = next((c for c in df.columns if c.startswith("gene")), None)
 	if coord_col is None:
 		raise ValueError(f"Couldn't find a 'co-ordinates' column in {rs_path}, found: {list(df.columns)}")
 	if cds_col is None:
@@ -302,7 +322,10 @@ def load_truq_reference_with_header(rs_path):
 		if cds:
 			# e.g. 'chr7:140753336 c.1799T>A'
 			variant = f"{variant} {cds}"
-		ref_dict[variant] = parse_percent(row[af_col]) if af_col else None
+		ref_dict[variant] = ReferenceVariant(
+			vaf=parse_percent(row[af_col]) if af_col else None,
+			gene=clean_text(row[gene_col]) if gene_col else None,
+		)
 	return ref_dict
 
 
@@ -316,7 +339,7 @@ def load_rna_fusion_reference(rs_path, build=None):
 	  'MET ex 14 Skipping') take their genes from the "5' Partner Exon" / "3' Partner Exon" columns ('EGFR--EGFR')
 	- If the file has "5' Breakpoint GRCh37" / "3' Breakpoint GRCh37" columns (or GRCh38, chosen by build),
 	  they are added to the key, e.g. 'CCDC6--RET chr10:61665880 chr10:43612032', for breakpoint matching
-	Returns {fusion: None} as there is no expected VAF.
+	Returns {fusion: ReferenceVariant} with no expected VAF; the gene is the fusion name as written in the file.
 	"""
 	df = pd.read_csv(rs_path, sep="\t", dtype=str, quoting=csv.QUOTE_NONE)
 	df.columns = [c.strip().lower() for c in df.columns]
@@ -351,7 +374,7 @@ def load_rna_fusion_reference(rs_path, build=None):
 		breakpoints = [parse_breakpoint(row[bp_5]), parse_breakpoint(row[bp_3])] if bp_5 and bp_3 else []
 		if len(breakpoints) == 2 and all(breakpoints):
 			fusion += "".join(f" {chrom}:{pos}" for chrom, pos in breakpoints)
-		ref_dict[fusion] = None
+		ref_dict[fusion] = ReferenceVariant(vaf=None, gene=name)
 	return ref_dict
 
 
@@ -363,7 +386,7 @@ REFERENCE_LOADERS = {
 
 
 def load_reference_variants(rs_path, reference_format="ctdna_csv", build=None):
-	"""Load a reference standard file using the loader for its format. Returns {variant: ref_vaf}."""
+	"""Load a reference standard file using the loader for its format. Returns {variant: ReferenceVariant}."""
 	require_file(rs_path, "Reference standards file")
 	if reference_format not in REFERENCE_LOADERS:
 		raise ValueError(f"Unknown reference_format '{reference_format}', expected one of {list(REFERENCE_LOADERS)}")
@@ -408,8 +431,13 @@ def load_sample_variants(variant_path, sample_id=None, allowed_filters=None):
 			pos = int(r["pos"])
 		except (ValueError, TypeError):
 			continue
-		cds = normalize_cds(r["hgvs_c"]) if has_cds else None
-		variants[variant] = SampleCall(chrom=variant.split(":")[0], pos=pos, vaf=vaf, cds=frozenset([cds]) if cds else frozenset())
+		raw_hgvs_c = clean_text(r["hgvs_c"]) if has_cds else None
+		cds = normalize_cds(raw_hgvs_c)
+		variants[variant] = SampleCall(
+			chrom=variant.split(":")[0], pos=pos, vaf=vaf,
+			cds=frozenset([cds]) if cds else frozenset(),
+			hgvs_c=(raw_hgvs_c,) if raw_hgvs_c else (),
+		)
 	return variants
 
 
@@ -498,6 +526,7 @@ def load_vcf_variants(vcf_path, sample_id=None, allowed_filters=None):
 				continue
 
 			cds = set()
+			raw_hgvs_c = []
 			if annotation:
 				info_id, hgvsc_index = annotation
 				for item in info.split(";"):
@@ -508,6 +537,8 @@ def load_vcf_variants(vcf_path, sample_id=None, allowed_filters=None):
 								c = normalize_cds(fields[hgvsc_index])
 								if c:
 									cds.add(c)
+									if fields[hgvsc_index] not in raw_hgvs_c:
+										raw_hgvs_c.append(fields[hgvsc_index])
 
 			format_values = dict(zip(fmt.split(":"), cols[sample_col].split(":")))
 			for alt_index, alt in enumerate(alts.split(",")):
@@ -520,6 +551,7 @@ def load_vcf_variants(vcf_path, sample_id=None, allowed_filters=None):
 				variant = normalize_variant(f"{chrom}:{pos}{ref}>{alt}")
 				variants[variant] = SampleCall(
 					chrom=variant.split(":")[0], pos=int(pos), vaf=np.round(vaf, 5), cds=frozenset(cds),
+					hgvs_c=tuple(raw_hgvs_c),
 				)
 
 	if annotation is None:
@@ -569,7 +601,7 @@ def load_fusion_names(fusion_path):
 
 def find_sample_call(variant, sample_variants):
 	"""
-	Return (sample_variant, sample_vaf) for a reference variant, or (None, None) if not called.
+	Return (sample_variant, SampleCall) for a reference variant, or (None, None) if not called.
 	Three kinds of reference variant:
 	- position and CDS change (TruQ b38, e.g. 'chr7:140753336 c.1799T>A'): a call on the same chromosome with the
 	  same hgvs_c, within CDS_MATCH_WINDOW bases of the position
@@ -580,7 +612,7 @@ def find_sample_call(variant, sample_variants):
 	location, _, ref_cds = variant.partition(" ")
 	if not ref_cds and ">" in variant:
 		call = sample_variants.get(variant)
-		return (variant, call.vaf) if call else (None, None)
+		return (variant, call) if call else (None, None)
 
 	match = re.match(r"^(chr[^:]+):(\d+)$", location)
 	if not match:
@@ -602,13 +634,24 @@ def find_sample_call(variant, sample_variants):
 		return None, None
 	if len(candidates) > 1:
 		print(f"⚠️ Warning: {len(candidates)} calls match {variant} ({', '.join(c for c, _ in candidates)}), using the highest VAF")
-	called, call = max(candidates, key=lambda c: c[1].vaf)
-	return called, call.vaf
+	return max(candidates, key=lambda c: c[1].vaf)
+
+
+def sample_hgvs_c(call, ref_cds):
+	"""
+	The hgvs_c to show for a matched call: the annotation(s) with the reference c. change if there is one
+	(a VCF can have one per transcript), otherwise all of them. '; ' separated, or None.
+	"""
+	if not call or not call.hgvs_c:
+		return None
+	shown = [h for h in call.hgvs_c if ref_cds and normalize_cds(h) == ref_cds] or list(call.hgvs_c)
+	return "; ".join(shown)
 
 
 def compare_sample(ref_variants, sample_variants, sample_fusions):
 	"""Compare one sample against its reference standard. Yields one result dict per reference variant."""
-	for variant, ref_vaf in ref_variants.items():
+	for variant, ref in ref_variants.items():
+		ref_vaf = ref.vaf
 		if "--" in variant:
 			partners, breakpoints = parse_reference_fusion(variant)
 			matched = next((f for f in sample_fusions if fusion_matches(partners, f.partners)), None)
@@ -616,8 +659,10 @@ def compare_sample(ref_variants, sample_variants, sample_fusions):
 				matched = next((f for f in sample_fusions
 					if breakpoints_match(breakpoints, (f.left_breakpoint, f.right_breakpoint))), None)
 			yield {
+				"gene": ref.gene,
 				"variant": variant,
 				"sample_variant": matched.name if matched else None,
+				"sample_hgvs_c": None,
 				"reference_vaf": ref_vaf,
 				"sample_vaf": None,
 				"difference": None,
@@ -626,7 +671,8 @@ def compare_sample(ref_variants, sample_variants, sample_fusions):
 			}
 			continue
 
-		sample_variant, sample_vaf = find_sample_call(variant, sample_variants)
+		sample_variant, call = find_sample_call(variant, sample_variants)
+		sample_vaf = call.vaf if call else None
 		if sample_vaf is not None and ref_vaf is not None:
 			diff = np.round(sample_vaf - ref_vaf, 5)
 			pct_diff = np.round((diff / ref_vaf * 100) if ref_vaf != 0 else 0, 3)
@@ -634,8 +680,10 @@ def compare_sample(ref_variants, sample_variants, sample_fusions):
 			diff = pct_diff = None
 
 		yield {
+			"gene": ref.gene,
 			"variant": variant,
 			"sample_variant": sample_variant,
+			"sample_hgvs_c": sample_hgvs_c(call, variant.partition(" ")[2]),
 			"reference_vaf": ref_vaf,
 			"sample_vaf": sample_vaf,
 			"difference": diff,
