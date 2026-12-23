@@ -1,0 +1,12 @@
+[project]
+name = "cancer-uom"
+version = "0.1.0"
+description = "Uncertainty of measurement calculations for the TSO500 ctDNA, DNA and RNA assays"
+readme = "README.md"
+# wren runs Python 3.7.12 (conda environment somatic_enrichment_nextflow)
+requires-python = ">=3.7.1"
+dependencies = [
+    "pandas>=1.3",
+    "pyyaml>=5.1",
+    "scipy>=1.7",
+]

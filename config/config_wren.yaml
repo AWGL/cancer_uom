@@ -1,0 +1,60 @@
+# File paths (relative to the repository directory)
+reference_dir: ./reference_standards/
+samples_dir: ./reference_samples/
+output_dir: ./output/{year}/{assay}/
+
+# Per assay settings (all required unless marked optional)
+#   reference_format:   ctdna_csv | truq | rna_fusions (see README)
+#   reference_standards: filename in reference_dir, or a mapping of name -> filename
+#                        when samples use different reference standards (samples CSV needs a 'reference_standard' column)
+#   reference_samples:  filename in samples_dir
+#   variant_file_path / fusion_file_path: optional, leave out if the assay has no variants / fusions
+#   breakpoint_build:   RNA only - which breakpoint columns of the reference file to use (GRCh37 or GRCh38)
+#   vcf_file_path / vcf_run_cutoff / vcf_allowed_filters: optional - runs whose YYMM is at or below the cutoff read
+#                       vcf_file_path instead of variant_file_path
+#   newer_run_cutoff:   runs whose first 4 digits (YYMM) are greater than this use newer_run_database_dir,
+#                       otherwise archive_run_database_dir
+assays:
+  ctdna:
+    reference_format: ctdna_csv
+    reference_standards: rs_ctDNA.csv
+    reference_samples: ctdna.csv
+    variant_file_path: "{base_dir}/{sample_id}_variants.tsv"
+    fusion_file_path: "{base_dir}/{sample_id}_fusion_check.csv"
+    # wren results directory paths
+    newer_run_cutoff: 2404
+    240718_database_dir: /data/output/results/{run_str}/tso500_ctdna/post_processing/results/database
+    newer_run_database_dir: /data/output/results/{run_str}/tso500_ctdna/post_processing/database
+    archive_run_database_dir: /data/output/archive_results/{year}/{month}/{run_str}/tso500_ctdna/post_processing/database
+
+  dna:
+    reference_format: truq
+    # GRCh38 TruQ files. To check old GRCh37 samples, change these to the _b37 files
+    reference_standards:
+      HD728: TruQ1_RS_HD728_b38.txt
+      HD730: TruQ1_RS_HD730_b38.txt
+    reference_samples: dna.csv
+    variant_file_path: "{base_dir}/{sample_id}_variants.tsv"
+    # Runs up to and including vcf_run_cutoff (YYMM) had out of panel variants filtered out of *_variants.tsv,
+    # so the annotated VCF is read instead. vcf_allowed_filters: VCF FILTER values counted as a call - a record is
+    # used only if all its flags are listed. Mutect2's multiallelic and clustered_events are expected in the TruQ standards
+    # (BRAF V600E and V600K share a position, KRAS G12A/G12R/G13D are within 5 bp) and are kept in *_variants.tsv
+    vcf_run_cutoff: 2605
+    vcf_file_path: "/data/output/results/{run_str}/TSO500/DNA_Analysis/results/annotation/{run_str}_{sample_id}_annot_gnomad_filt.vcf.gz"
+    vcf_allowed_filters: [PASS, ".", multiallelic, clustered_events]
+    # wren results directory paths
+    newer_run_cutoff: 2404
+    newer_run_database_dir: /data/output/results/{run_str}/TSO500/DNA_Analysis/results/Database
+    archive_run_database_dir: /data/output/archive_results/{year}/{month}/{run_str}/TSO500/DNA_Analysis/results/Database
+
+  rna:
+    reference_format: rna_fusions
+    # breakpoint columns of RS_rna.txt to use - must match the build of the pipeline's fusion_check breakpoints
+    breakpoint_build: GRCh37
+    reference_standards: RS_rna.txt
+    reference_samples: rna.csv
+    fusion_file_path: "{base_dir}/{sample_id}_fusion_check.csv"
+    # wren results directory paths
+    newer_run_cutoff: 2404
+    newer_run_database_dir: /data/output/results/{run_str}/TSO500/Gathered_Results/Database
+    archive_run_database_dir: /data/output/archive_results/{year}/{month}/{run_str}/TSO500/Gathered_Results/Database
